@@ -2,6 +2,7 @@
 
 //! ROX DRM Driver for AMD GFX11/12 GPUs
 
+mod discovery;
 mod driver;
 mod file;
 mod gem;

@@ -19,6 +19,8 @@ impl<const OFFSET: usize> Register<OFFSET> {
     }
 }
 
-/// VRAM size in megabytes.
-/// amdgpu dword offset 0xDE3, byte offset 0x378C.
+pub(crate) const MM_INDEX: Register<0x0> = Register;
+pub(crate) const MM_INDEX_HI: Register<0x18> = Register;
+pub(crate) const MM_DATA: Register<0x4> = Register;
+
 pub(crate) const RCC_CONFIG_MEMSIZE: Register<0x378C> = Register;

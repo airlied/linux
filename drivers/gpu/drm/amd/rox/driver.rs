@@ -14,7 +14,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{file::RoxFile, gem::RoxObject, gpu::GpuInfo};
+use crate::{discovery, file::RoxFile, gem::RoxObject, gpu::GpuInfo};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -33,6 +33,8 @@ pub(crate) struct RoxPciData<'bound> {
     bar: pci::DevresBar,
     #[expect(unused)]
     gpu_info: GpuInfo,
+    #[expect(unused)]
+    discovery: KBox<discovery::DiscoveryInfo>,
 }
 
 /// DRM registration data (what the ioctls get alongside the device).
@@ -100,6 +102,20 @@ impl pci::Driver for RoxDriver {
         let gpu_info = GpuInfo::new(&bar_view)?;
         dev_info!(pdev, "VRAM: {} MB\n", gpu_info.vram_size_mb);
 
+        let discovery = discovery::parse_discovery(&bar_view, gpu_info.vram_size_mb)?;
+
+        for block in discovery.ip_blocks.iter() {
+            dev_info!(
+                pdev,
+                "  IP: {} instance {} v{}.{}.{}\n",
+                block.hw_ip.name(),
+                block.instance,
+                block.version.major,
+                block.version.minor,
+                block.version.revision
+            );
+        }
+
         let bar_devres = bar.into_devres()?;
 
         let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;
@@ -124,6 +140,7 @@ impl pci::Driver for RoxDriver {
             reg,
             bar: bar_devres,
             gpu_info,
+            discovery,
         })
     }
 }
