@@ -10,16 +10,12 @@ pub(crate) const C2PMSG_33: u32 = 0x0061;
 pub(crate) const C2PMSG_35: u32 = 0x0063;
 pub(crate) const C2PMSG_36: u32 = 0x0064;
 
-// Ring buffer registers (used in phase 5c)
-#[allow(unused)]
+// Ring buffer registers
 pub(crate) const C2PMSG_64: u32 = 0x0080;
 #[allow(unused)]
 pub(crate) const C2PMSG_67: u32 = 0x0083;
-#[allow(unused)]
 pub(crate) const C2PMSG_69: u32 = 0x0085;
-#[allow(unused)]
 pub(crate) const C2PMSG_70: u32 = 0x0086;
-#[allow(unused)]
 pub(crate) const C2PMSG_71: u32 = 0x0087;
 
 // Sign of life register

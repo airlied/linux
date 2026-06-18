@@ -9,7 +9,7 @@ use kernel::time::Delta;
 use kernel::time::delay::fsleep;
 
 use crate::discovery::{DiscoveryInfo, HwIp, IpVersion};
-use crate::{psp_reg, soc15};
+use crate::{psp_cmd, psp_reg, soc15};
 
 // PSP firmware component types (from psp_gfx_if.h enum psp_fw_type)
 const PSP_FW_TYPE_PSP_SOS: u32 = 1;
@@ -551,6 +551,179 @@ pub(crate) fn boot_psp(
     bootloader_load_sos(soc, &buf, fw_gpu_addr, fw_data, &psp_fw.sos)?;
 
     Ok(())
+}
+
+pub(crate) struct PspRing<'a> {
+    ring_buf: Coherent<'a, [u8]>,
+    cmd_buf: Coherent<'a, [u8]>,
+    fence_buf: Coherent<'a, [u8]>,
+    fence_value: u32,
+}
+
+pub(crate) fn ring_create<'a>(
+    soc: &soc15::SocAccessor<'_>,
+    dev: &'a Device<Bound>,
+) -> Result<PspRing<'a>> {
+    let ring_buf = Coherent::zeroed_slice(dev, psp_cmd::PSP_RING_SIZE, GFP_KERNEL)?;
+    let cmd_buf = Coherent::zeroed_slice(dev, psp_cmd::PSP_CMD_BUFFER_SIZE, GFP_KERNEL)?;
+    let fence_buf = Coherent::zeroed_slice(dev, psp_cmd::PSP_FENCE_BUFFER_SIZE, GFP_KERNEL)?;
+
+    // The TOS reaches these at their raw DMA addresses via the AGESA
+    // passthrough (the whole PSP phase runs before mmhub_program).
+
+    // Wait for TOS ready
+    wait_for_reg(
+        soc,
+        psp_reg::C2PMSG_64,
+        psp_cmd::MBOX_TOS_READY_MASK,
+        psp_cmd::MBOX_TOS_READY_FLAG,
+    )?;
+
+    // Write ring base address
+    let ring_dma = ring_buf.dma_address();
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_69, 0, ring_dma as u32)?;
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_70, 0, (ring_dma >> 32) as u32)?;
+
+    // Write ring size
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_71, 0, psp_cmd::PSP_RING_SIZE as u32)?;
+
+    // Send init command: ring_type << 16
+    soc.wreg32(
+        HwIp::Mp0,
+        0,
+        psp_reg::C2PMSG_64,
+        0,
+        psp_cmd::PSP_RING_TYPE_KM << 16,
+    )?;
+
+    fsleep(Delta::from_millis(20));
+
+    // Wait for response flag
+    wait_for_reg(
+        soc,
+        psp_reg::C2PMSG_64,
+        psp_cmd::MBOX_TOS_RESP_MASK,
+        psp_cmd::MBOX_TOS_RESP_FLAG,
+    )?;
+
+    pr_info!("rox: PSP ring buffer created\n");
+
+    Ok(PspRing {
+        ring_buf,
+        cmd_buf,
+        fence_buf,
+        fence_value: 0,
+    })
+}
+
+const PSP_FENCE_TIMEOUT: u32 = 20000;
+
+#[allow(unused)]
+fn ring_submit(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+) -> Result {
+    let ring_size_dw = psp_cmd::PSP_RING_SIZE as u32 / 4;
+    let frame_size_dw = core::mem::size_of::<psp_cmd::PspGfxRbFrame>() as u32 / 4;
+
+    // Get current write pointer (in dwords)
+    let wptr = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_67, 0)?;
+
+    // Calculate frame pointer within the ring
+    let frame_idx = if (wptr % ring_size_dw) == 0 {
+        0usize
+    } else {
+        (wptr / frame_size_dw) as usize
+    };
+
+    if frame_idx >= psp_cmd::PSP_RING_NUM_FRAMES {
+        return Err(EINVAL);
+    }
+
+    let frame_byte_offset = frame_idx * core::mem::size_of::<psp_cmd::PspGfxRbFrame>();
+
+    // SAFETY: frame_byte_offset is within the ring buffer allocation, properly aligned.
+    let frame_ptr = unsafe {
+        ring.ring_buf
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(frame_byte_offset)
+            .cast::<psp_cmd::PspGfxRbFrame>()
+    };
+
+    // Increment fence value
+    ring.fence_value = ring.fence_value.wrapping_add(1);
+
+    let cmd_dma = ring.cmd_buf.dma_address();
+    let fence_dma = ring.fence_buf.dma_address();
+
+    // SAFETY: frame_ptr is within our DMA allocation and properly aligned.
+    unsafe {
+        core::ptr::write_bytes(frame_ptr, 0, 1);
+        (*frame_ptr).cmd_buf_addr_lo = cmd_dma as u32;
+        (*frame_ptr).cmd_buf_addr_hi = (cmd_dma >> 32) as u32;
+        (*frame_ptr).cmd_buf_size = psp_cmd::PSP_CMD_BUFFER_SIZE as u32;
+        (*frame_ptr).fence_addr_lo = fence_dma as u32;
+        (*frame_ptr).fence_addr_hi = (fence_dma >> 32) as u32;
+        (*frame_ptr).fence_value = ring.fence_value;
+    }
+
+    // Advance write pointer
+    let new_wptr = (wptr + frame_size_dw) % ring_size_dw;
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_67, 0, new_wptr)?;
+
+    Ok(())
+}
+
+#[allow(unused)]
+fn ring_wait_for_completion(ring: &PspRing<'_>) -> Result {
+    let fence_ptr = ring.fence_buf.as_ptr().cast::<u32>();
+
+    for _ in 0..PSP_FENCE_TIMEOUT {
+        // SAFETY: fence_ptr points to our DMA allocation; volatile read for device-written data.
+        let val = unsafe { core::ptr::read_volatile(fence_ptr) };
+        if val == ring.fence_value {
+            return Ok(());
+        }
+        fsleep(Delta::from_micros(60));
+    }
+
+    pr_err!("rox: PSP ring fence timeout (expected {}, got {})\n",
+        ring.fence_value,
+        unsafe { core::ptr::read_volatile(fence_ptr) }
+    );
+    Err(ETIMEDOUT)
+}
+
+#[allow(unused)]
+pub(crate) fn psp_cmd_submit(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    cmd: &psp_cmd::PspGfxCmdResp,
+) -> Result<u32> {
+    // Copy command to the DMA command buffer
+    // SAFETY: No device access to cmd_buf until ring_submit writes the wptr.
+    let cmd_slice = unsafe { ring.cmd_buf.as_mut() };
+    cmd_slice.fill(0);
+    let cmd_bytes = unsafe {
+        core::slice::from_raw_parts(
+            cmd as *const psp_cmd::PspGfxCmdResp as *const u8,
+            core::mem::size_of::<psp_cmd::PspGfxCmdResp>(),
+        )
+    };
+    cmd_slice[..cmd_bytes.len()].copy_from_slice(cmd_bytes);
+
+    ring_submit(soc, ring)?;
+    ring_wait_for_completion(ring)?;
+
+    // Read response status from the command buffer
+    // SAFETY: PSP has finished writing; we read the response after fence completion.
+    let resp_status = unsafe {
+        let resp = ring.cmd_buf.as_ptr().cast::<psp_cmd::PspGfxCmdResp>();
+        (*resp).resp_status()
+    };
+
+    Ok(resp_status)
 }
 
 fn log_components(fw: &PspFirmware, ver: &IpVersion) {

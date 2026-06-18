@@ -129,6 +129,9 @@ impl pci::Driver for RoxDriver {
         psp::boot_psp(&soc, pdev.as_ref(), &psp_fw)?;
         dev_info!(pdev, "PSP booted successfully.\n");
 
+        let _psp_ring = psp::ring_create(&soc, pdev.as_ref())?;
+        dev_info!(pdev, "PSP ring buffer ready.\n");
+
         let bar_devres = bar.into_devres()?;
 
         let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;
