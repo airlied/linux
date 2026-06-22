@@ -838,6 +838,11 @@ pub(crate) fn psp_tmr_init(
 
 // PSP firmware types for LOAD_IP_FW (psp_gfx_fw_type from psp_gfx_if.h).
 const GFX_FW_TYPE_RLC_G: u32 = 8;
+const GFX_FW_TYPE_CP_MES: u32 = 33;
+const GFX_FW_TYPE_MES_STACK: u32 = 34;
+const GFX_FW_TYPE_CP_MES_KIQ: u32 = 81;
+const GFX_FW_TYPE_MES_KIQ_STACK: u32 = 82;
+const GFX_FW_TYPE_SMU: u32 = 18;
 const GFX_FW_TYPE_RLC_RESTORE_LIST_GPM: u32 = 20;
 const GFX_FW_TYPE_RLC_RESTORE_LIST_SRM: u32 = 21;
 const GFX_FW_TYPE_RLC_RESTORE_LIST_CNTL: u32 = 22;
@@ -897,6 +902,27 @@ fn load_ip_fw_blob(
 
 fn fw_slice(data: &[u8], offset: usize, size: usize) -> Result<&[u8]> {
     data.get(offset..offset + size).ok_or(EINVAL)
+}
+
+fn load_smu_fw(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    dev: &Device<Bound>,
+    discovery: &DiscoveryInfo,
+) -> Result {
+    let mp1 = discovery.find(HwIp::Mp1, 0).ok_or(ENODEV)?;
+    let name = CString::try_from_fmt(fmt!(
+        "amdgpu/smu_{}_{}_{}.bin",
+        mp1.version.major, mp1.version.minor, mp1.version.revision
+    ))?;
+    let fw = Firmware::request(&name, dev.as_ref())?;
+    let data = fw.data();
+    // smc_firmware_header_v1_0: common header, ucode at array_offset with ucode_size
+    let ucode_offset = read_u32_le(data, 0x18)? as usize;
+    let ucode_size = read_u32_le(data, 0x14)? as usize;
+    let ucode = fw_slice(data, ucode_offset, ucode_size)?;
+    load_ip_fw_blob(soc, ring, staging, ucode, GFX_FW_TYPE_SMU, "SMU")
 }
 
 fn load_sdma_fw(
@@ -975,6 +1001,39 @@ fn load_imu_fw(
 
     let dram = fw_slice(data, array_offset + iram_size, dram_size)?;
     load_ip_fw_blob(soc, ring, staging, dram, GFX_FW_TYPE_IMU_D, "IMU_D")
+}
+
+fn load_mes_fw(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    dev: &Device<Bound>,
+    gc_ver: &IpVersion,
+    suffix: &str,
+    ucode_type: u32,
+    data_type: u32,
+    ucode_name: &str,
+    data_name: &str,
+) -> Result {
+    let name = CString::try_from_fmt(fmt!(
+        "amdgpu/gc_{}_{}_{}{}.bin",
+        gc_ver.major, gc_ver.minor, gc_ver.revision, suffix
+    ))?;
+    let fw = Firmware::request(&name, dev.as_ref())?;
+    let data = fw.data();
+    // mes_firmware_header_v1_0: common(0x20) + mes fields
+    // mes_ucode_size_bytes at 0x24, mes_ucode_offset_bytes at 0x28
+    // mes_ucode_data_size_bytes at 0x30, mes_ucode_data_offset_bytes at 0x34
+    let ucode_size = read_u32_le(data, 0x24)? as usize;
+    let ucode_offset = read_u32_le(data, 0x28)? as usize;
+    let data_size = read_u32_le(data, 0x30)? as usize;
+    let data_offset = read_u32_le(data, 0x34)? as usize;
+
+    let ucode = fw_slice(data, ucode_offset, ucode_size)?;
+    load_ip_fw_blob(soc, ring, staging, ucode, ucode_type, ucode_name)?;
+
+    let ddata = fw_slice(data, data_offset, data_size)?;
+    load_ip_fw_blob(soc, ring, staging, ddata, data_type, data_name)
 }
 
 fn load_rlc_fw(
@@ -1065,6 +1124,11 @@ pub(crate) fn psp_load_ip_firmware(
         sdma_ver.major, sdma_ver.minor, sdma_ver.revision
     );
 
+    // SMU firmware loaded first (before main loop in C driver).
+    if psp_autoload_supported(discovery) {
+        load_smu_fw(soc, ring, &staging, dev, discovery)?;
+    }
+
     // Load in ucode_id index order to match the C driver.
     load_sdma_fw(soc, ring, &staging, dev, sdma_ver)?;
 
@@ -1092,6 +1156,18 @@ pub(crate) fn psp_load_ip_firmware(
             (GFX_FW_TYPE_RS64_MEC_P1_STACK, "RS64_MEC_P1_STACK"),
         ],
         "RS64_MEC",
+    )?;
+
+    // MES firmware (pipe 0 = SCHED, pipe 1 = KIQ).
+    load_mes_fw(
+        soc, ring, &staging, dev, gc_ver, "_mes",
+        GFX_FW_TYPE_CP_MES, GFX_FW_TYPE_MES_STACK,
+        "CP_MES", "MES_STACK",
+    )?;
+    load_mes_fw(
+        soc, ring, &staging, dev, gc_ver, "_mes1",
+        GFX_FW_TYPE_CP_MES_KIQ, GFX_FW_TYPE_MES_KIQ_STACK,
+        "CP_MES_KIQ", "MES_KIQ_STACK",
     )?;
 
     // IMU firmware (loaded before RLC in ucode_id order).
