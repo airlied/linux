@@ -14,7 +14,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, psp, sdma, soc15, ttm};
+use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gfx, gmc, gpu::GpuInfo, psp, sdma, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -39,6 +39,8 @@ pub(crate) struct RoxPciData<'bound> {
     psp_ring: psp::PspRing<'bound>,
     #[expect(unused)]
     sdma_ring: sdma::SdmaRing<'bound>,
+    #[expect(unused)]
+    gfx_ring: gfx::GfxRing<'bound>,
 }
 
 /// DRM registration data (what the ioctls get alongside the device).
@@ -164,6 +166,11 @@ impl pci::Driver for RoxDriver {
 
         sdma::sdma_ring_test(&soc, &mut sdma_ring)?;
 
+        let mut gfx_ring = gfx::gfx_init(&soc, pdev.as_ref())?;
+        dev_info!(pdev, "GFX KIQ ring initialized.\n");
+
+        gfx::gfx_ring_test(&soc, &mut gfx_ring)?;
+
         let bar_devres = bar.into_devres()?;
 
         let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;
@@ -195,6 +202,7 @@ impl pci::Driver for RoxDriver {
             discovery,
             psp_ring,
             sdma_ring,
+            gfx_ring,
         })
     }
 }

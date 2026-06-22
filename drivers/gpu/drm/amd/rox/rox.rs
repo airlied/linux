@@ -6,6 +6,7 @@ mod discovery;
 mod driver;
 mod file;
 mod gem;
+mod gfx;
 mod gmc;
 mod gpu;
 mod psp;
