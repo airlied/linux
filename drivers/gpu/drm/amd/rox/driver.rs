@@ -16,7 +16,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, fence, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, ih, psp, sdma, soc15, ttm};
+use crate::{discovery, discovery::HwIp, fence, file::RoxFile, gem::RoxObject, gfx, gmc, gpu::GpuInfo, ih, psp, sdma, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -49,6 +49,8 @@ pub(crate) struct RoxPciData<'bound> {
     fence: Pin<KBox<fence::FenceDriver<'bound>>>,
     #[expect(unused)]
     sdma_ring: sdma::SdmaRing<'bound>,
+    #[expect(unused)]
+    gfx_ring: gfx::GfxRing<'bound>,
     #[expect(unused)]
     gpu_info: GpuInfo,
     #[expect(unused)]
@@ -181,6 +183,8 @@ impl pci::Driver for RoxDriver {
 
         psp::smu_disable_gfxoff(&soc)?;
 
+        gfx::imu_init(&soc)?;
+
         gmc::wait_for_rlc_autoload(&soc)?;
 
         // The PSP phase is complete — program both hubs with our GART
@@ -218,6 +222,20 @@ impl pci::Driver for RoxDriver {
         )?;
         ih::ih_enable_intr(&soc)?;
         dev_info!(pdev, "IH IRQ registered.\n");
+
+        // C driver order: GC hw_init (golden registers, RS64 config, RLC,
+        // CP/KIQ resume) BEFORE SDMA hw_init.
+        let mut gfx_ring = gfx::gfx_init(
+            &soc,
+            pdev.as_ref(),
+            vram_view,
+            pdev.revision_id(),
+            &mut gart,
+            &discovery,
+        )?;
+        dev_info!(pdev, "GFX KIQ ring initialized.\n");
+
+        gfx::gfx_ring_test(&soc, &mut gfx_ring, doorbell_view, &fence)?;
 
         // SDMA hw_init (C: sdma_v7_0_start after the GC block).
         let mut sdma_ring = {
@@ -273,6 +291,7 @@ impl pci::Driver for RoxDriver {
             ih_irq,
             fence,
             sdma_ring,
+            gfx_ring,
             gpu_info,
             discovery,
             psp_ring,

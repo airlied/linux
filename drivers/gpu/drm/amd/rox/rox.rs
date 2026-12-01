@@ -8,6 +8,7 @@ mod file;
 mod gart;
 mod fence;
 mod gem;
+mod gfx;
 mod gmc;
 mod ih;
 mod gpu;

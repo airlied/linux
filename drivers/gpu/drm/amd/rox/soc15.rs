@@ -190,10 +190,8 @@ const BIF_BX0_REMAP_HDP_REG_FLUSH_CNTL: u32 = 0x012e;
 const RCC_DOORBELL_APER_EN: u32 = 0x00c0;
 // GDC S2A (system-to-atomic) doorbell routing entries
 // (nbif_v6_3_1_{gc_doorbell_init,sdma_doorbell_range}).
-#[expect(dead_code)]
 const GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL: u32 = 0x01cb;
 const GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL: u32 = 0x01cd;
-#[expect(dead_code)]
 const GDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL: u32 = 0x01ce;
 
 // NBIO segment 5 registers:
@@ -236,6 +234,27 @@ pub(crate) fn soc_common_init(soc: &SocAccessor<'_>) -> Result {
         (MMIO_REG_HOLE_OFFSET + 4) as u32,
     )?;
 
+    Ok(())
+}
+
+/// Route the GC (CP/MEC) doorbells through the GDC S2A entries
+/// (mirrors nbif_v6_3_1_gc_doorbell_init — the C driver calls this from
+/// gfx_v12_0_hw_init whenever the nbio implements it, which NBIF 6.3.1 does).
+pub(crate) fn gc_doorbell_init(soc: &SocAccessor<'_>) -> Result {
+    soc.wreg32(
+        HwIp::Nbio,
+        0,
+        GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL,
+        2,
+        0x3000_0007,
+    )?;
+    soc.wreg32(
+        HwIp::Nbio,
+        0,
+        GDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL,
+        2,
+        0x3000_000d,
+    )?;
     Ok(())
 }
 

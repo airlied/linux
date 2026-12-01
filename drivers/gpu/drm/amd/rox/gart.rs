@@ -103,7 +103,6 @@ impl Gart {
     }
 
     /// Dump the first `n` PTEs for diagnostics.
-    #[expect(dead_code)]
     pub(crate) fn dump_first_ptes(&self, vram_io: crate::soc15::MmioRegion<'_>, n: usize) {
         for i in 0..n {
             let off = self.table_bar_off + i * 8;
