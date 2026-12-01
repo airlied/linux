@@ -1,12 +1,34 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use kernel::io::{Io, Mmio, Region};
+use kernel::io::{Io, IoBackend, Mmio, MmioBackend, MmioRaw, Region};
 use kernel::prelude::*;
 
 use crate::discovery::{DiscoveryInfo, HwIp};
 
 /// An MMIO view over a BAR (or any raw iomem region).
 pub(crate) type MmioRegion<'a> = Mmio<'a, Region>;
+
+/// Build an MMIO view over a raw iomem base and size.
+///
+/// # Safety
+///
+/// `base` must point at a valid iomem mapping that stays mapped for the
+/// lifetime of the returned view's lifetime parameter (in practice: a
+/// devres-owned PCI BAR, valid for the whole bound scope of the device).
+#[expect(dead_code)]
+pub(crate) fn raw_mmio(base: usize, size: usize) -> Result<MmioRegion<'static>> {
+    let raw = MmioRaw::new_region(base, size)?;
+    // SAFETY: per the safety contract of this function.
+    Ok(unsafe { Mmio::from_raw(raw) })
+}
+
+/// Extract the raw iomem base address of an MMIO view, for reconstructing
+/// views later through [`raw_mmio`].
+pub(crate) fn mmio_base(view: MmioRegion<'_>) -> usize {
+    // The pointer is not dereferenced here — only its address is used, and
+    // `MmioBackend` pointers are the iomem mapping addresses.
+    <MmioBackend as IoBackend>::as_ptr(view).addr()
+}
 
 pub(crate) struct SocAccessor<'a> {
     io: MmioRegion<'a>,

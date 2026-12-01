@@ -7,14 +7,16 @@ use kernel::{
     drm,
     drm::gem,
     io::IoBase,
+    irq,
     pci,
     pci::{Class, ClassMask, Vendor},
     prelude::*,
+    sync::Arc,
     sync::aref::ARef,
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, psp, soc15, ttm};
+use crate::{discovery, discovery::HwIp, fence, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, ih, psp, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -39,6 +41,12 @@ pub(crate) struct RoxPciData<'bound> {
     /// translations.
     #[expect(unused)]
     gart: crate::gart::Gart,
+    #[expect(unused)]
+    ih: ih::Ih<'bound>,
+    #[expect(unused)]
+    ih_irq: Arc<irq::Registration<'bound, ih::IhIrq>>,
+    #[expect(unused)]
+    fence: Pin<KBox<fence::FenceDriver<'bound>>>,
     #[expect(unused)]
     gpu_info: GpuInfo,
     #[expect(unused)]
@@ -151,7 +159,7 @@ impl pci::Driver for RoxDriver {
         let vram_bar = pdev.iomap_region(0, c"rox_vram")?;
         let vram_view = vram_bar.as_view();
         let doorbell_bar = pdev.iomap_region(2, c"rox_doorbell")?;
-        let (gmc_info, gart) =
+        let (gmc_info, mut gart) =
             gmc::gmc_init(&soc, vram_view, gpu_info.vram_size_mb)?;
         dev_info!(
             pdev,
@@ -180,6 +188,34 @@ impl pci::Driver for RoxDriver {
 
         gmc::gfxhub_init(&soc, &gmc_info, &gart)?;
         dev_info!(pdev, "GFXHUB programmed.\n");
+
+        // Fence driver: a GPU-written sequence-number slot plus a
+        // waitqueue, completed from the IH handler on SDMA trap and CP EOP
+        // IVs. Must exist before the IH handler is built.
+        let fence_init = fence::FenceDriver::new(pdev.as_ref(), vram_view, &mut gart)?;
+        let fence = KBox::pin_init(fence_init, GFP_KERNEL)?;
+        dev_info!(pdev, "Fence driver initialized.\n");
+
+        // IH ring bring-up, BEFORE the engines: engine ring tests complete
+        // via interrupts, so the handler must already be registered.
+        let ih = ih::ih_init(&soc, pdev.as_ref(), vram_view, &mut gart)?;
+        dev_info!(pdev, "IH initialized.\n");
+
+        let irq_req = pdev.msi_irq()?;
+        // NOTE: the handler is passed as its `Result` — `Result<T, E>`
+        // implements `PinInit<T, E>`, which is what the registration takes.
+        let doorbell_view = doorbell_bar.as_view();
+        let handler = ih::IhIrq::new(&soc, &ih, bar_view, doorbell_view, &fence);
+        // SAFETY: the registration (and its handler) is dropped with the
+        // driver data when the device is unbound.
+        let ih_irq = Arc::pin_init(
+            unsafe {
+                irq::Registration::new(irq_req, irq::Flags::TRIGGER_NONE, c"rox-ih", handler)
+            },
+            GFP_KERNEL,
+        )?;
+        ih::ih_enable_intr(&soc)?;
+        dev_info!(pdev, "IH IRQ registered.\n");
 
         let bar_devres = bar.into_devres()?;
         let doorbell_devres = doorbell_bar.into_devres()?;
@@ -213,6 +249,9 @@ impl pci::Driver for RoxDriver {
             doorbell_bar: doorbell_devres,
             vram_bar: vram_devres,
             gart,
+            ih,
+            ih_irq,
+            fence,
             gpu_info,
             discovery,
             psp_ring,

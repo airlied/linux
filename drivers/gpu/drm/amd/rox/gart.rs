@@ -228,7 +228,6 @@ impl Gart {
 
     /// Map `dma_addr..+len` into the aperture and return the GPU VA
     /// (bump allocator, 4K-aligned, like `amdgpu_gart_bind`).
-    #[expect(dead_code)]
     pub(crate) fn map(
         &mut self,
         vram_io: crate::soc15::MmioRegion<'_>,
