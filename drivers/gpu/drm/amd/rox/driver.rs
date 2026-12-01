@@ -14,7 +14,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gpu::GpuInfo, soc15};
+use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gpu::GpuInfo, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -123,6 +123,10 @@ impl pci::Driver for RoxDriver {
         let bar_devres = bar.into_devres()?;
 
         let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;
+
+        // Run TTM verification test using the DRM device's vma_manager.
+        ttm::ttm_test(drm_dev.as_raw(), &gpu_info)?;
+        dev_info!(pdev, "TTM test passed.\n");
 
         dev_info!(pdev, "ROX initialized.\n");
 

@@ -348,7 +348,8 @@ pub struct Device<T: drm::Driver, C: DeviceContext = Normal> {
 }
 
 impl<T: drm::Driver, C: DeviceContext> Device<T, C> {
-    pub(crate) fn as_raw(&self) -> *mut bindings::drm_device {
+    /// Get the raw C representation of the DRM device.
+    pub fn as_raw(&self) -> *mut bindings::drm_device {
         self.dev.get()
     }
 

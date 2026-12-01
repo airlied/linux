@@ -3,6 +3,7 @@
 config DRM_ROX
 	tristate "ROX (Rust AMD GFX11/12 GPU driver)"
 	depends on 64BIT && DRM && PCI && RUST && !CPU_BIG_ENDIAN
+	select DRM_ROX_TTM
 	help
 	  Experimental Rust DRM driver for AMD GFX11/12 GPUs.
 
@@ -10,3 +11,13 @@ config DRM_ROX
 	  for production use.
 
 	  If unsure, say N.
+
+# The Rust TTM abstractions (rust/kernel/drm/ttm/) are part of the kernel
+# crate, which is always built into vmlinux. They can therefore only wrap
+# TTM when TTM itself is built in. Selecting the tristate DRM_TTM from a
+# tristate here would only promote it to m when rox is a module, which breaks
+# the vmlinux link with undefined ttm_* symbols. Route the select through
+# this hidden bool so DRM_TTM is always forced to y.
+config DRM_ROX_TTM
+	bool
+	select DRM_TTM
