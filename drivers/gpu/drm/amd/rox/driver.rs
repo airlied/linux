@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-2.0
+
+use kernel::{
+    alloc::KBox,
+    alloc::flags::GFP_KERNEL,
+    device::Core,
+    drm,
+    drm::gem,
+    io::IoBase,
+    pci,
+    pci::{Class, ClassMask, Vendor},
+    prelude::*,
+    sync::aref::ARef,
+};
+use core::pin::Pin;
+
+use crate::{file::RoxFile, gem::RoxObject, gpu::GpuInfo};
+
+pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
+
+pub(crate) struct RoxDrmDriver;
+
+pub(crate) struct RoxDriver;
+
+pub(crate) struct RoxPciData<'bound> {
+    #[expect(unused)]
+    drm: ARef<RoxDevice>,
+    #[expect(unused)]
+    reg: Pin<KBox<drm::Registration<'bound, RoxDrmDriver>>>,
+    /// The devres BAR guard. Dropping a Devres revokes and releases the
+    /// BAR mapping — it must stay alive for the whole binding.
+    #[expect(unused)]
+    bar: pci::DevresBar,
+    #[expect(unused)]
+    gpu_info: GpuInfo,
+}
+
+/// DRM registration data (what the ioctls get alongside the device).
+pub(crate) struct RoxRegData<'a> {
+    _unused: core::marker::PhantomData<&'a ()>,
+}
+
+const INFO: drm::DriverInfo = drm::DriverInfo {
+    major: 0,
+    minor: 0,
+    patchlevel: 1,
+    name: c"rox",
+    desc: c"AMD ROX GPU Driver (GFX11/12)",
+};
+
+kernel::pci_device_table!(
+    PCI_TABLE,
+    <RoxDriver as pci::Driver>::IdInfo,
+    [
+        (
+            pci::DeviceId::from_class_and_vendor(
+                Class::DISPLAY_VGA,
+                ClassMask::Full,
+                Vendor::ATI
+            ),
+            ()
+        ),
+        (
+            pci::DeviceId::from_class_and_vendor(
+                Class::DISPLAY_OTHER,
+                ClassMask::Full,
+                Vendor::ATI
+            ),
+            ()
+        ),
+        (
+            pci::DeviceId::from_class_and_vendor(
+                Class::ACCELERATOR_PROCESSING,
+                ClassMask::Full,
+                Vendor::ATI
+            ),
+            ()
+        ),
+    ]
+);
+
+#[vtable]
+impl pci::Driver for RoxDriver {
+    type IdInfo = ();
+    type Data<'bound> = RoxPciData<'bound>;
+    const ID_TABLE: pci::IdTable<Self::IdInfo> = &PCI_TABLE;
+
+    fn probe<'bound>(
+        pdev: &'bound pci::Device<Core<'_>>,
+        _info: Option<&'bound Self::IdInfo>,
+    ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
+        dev_info!(pdev, "Probing ROX GPU driver.\n");
+
+        pdev.enable_device_mem()?;
+        pdev.set_master();
+
+        let bar = pdev.iomap_region(5, c"rox")?;
+        let bar_view = bar.as_view();
+
+        let gpu_info = GpuInfo::new(&bar_view)?;
+        dev_info!(pdev, "VRAM: {} MB\n", gpu_info.vram_size_mb);
+
+        let bar_devres = bar.into_devres()?;
+
+        let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;
+
+        dev_info!(pdev, "ROX initialized.\n");
+
+        // SAFETY: `RoxPciData` (which owns the registration) is dropped
+        // when the device is unbound; it is never leaked.
+        let reg = KBox::pin_init(
+            unsafe {
+                drm::Registration::new(
+                    pdev.as_ref(),
+                    drm_dev,
+                    RoxRegData { _unused: core::marker::PhantomData },
+                )
+            },
+            GFP_KERNEL,
+        )?;
+
+        Ok(RoxPciData {
+            drm: reg.device().into(),
+            reg,
+            bar: bar_devres,
+            gpu_info,
+        })
+    }
+}
+
+#[vtable]
+impl drm::Driver for RoxDrmDriver {
+    type RegistrationData<'a> = RoxRegData<'a>;
+    type File<'a> = RoxFile;
+    type Object = gem::Object<RoxObject>;
+    type ParentDevice<Ctx: kernel::device::DeviceContext> = pci::Device<Ctx>;
+
+    const INFO: drm::DriverInfo = INFO;
+    const FEAT_RENDER: bool = true;
+
+    kernel::declare_drm_ioctls! {}
+}

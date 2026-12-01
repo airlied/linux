@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_ROX
+	tristate "ROX (Rust AMD GFX11/12 GPU driver)"
+	depends on 64BIT && DRM && PCI && RUST && !CPU_BIG_ENDIAN
+	help
+	  Experimental Rust DRM driver for AMD GFX11/12 GPUs.
+
+	  This is a proof-of-concept driver and is not intended
+	  for production use.
+
+	  If unsure, say N.
