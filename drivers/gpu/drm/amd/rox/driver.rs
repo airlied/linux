@@ -35,6 +35,8 @@ pub(crate) struct RoxPciData<'bound> {
     gpu_info: GpuInfo,
     #[expect(unused)]
     discovery: KBox<discovery::DiscoveryInfo>,
+    #[expect(unused)]
+    psp_ring: psp::PspRing<'bound>,
 }
 
 /// DRM registration data (what the ioctls get alongside the device).
@@ -129,8 +131,17 @@ impl pci::Driver for RoxDriver {
         psp::boot_psp(&soc, pdev.as_ref(), &psp_fw)?;
         dev_info!(pdev, "PSP booted successfully.\n");
 
-        let _psp_ring = psp::ring_create(&soc, pdev.as_ref())?;
+        let mut psp_ring = psp::ring_create(&soc, pdev.as_ref())?;
         dev_info!(pdev, "PSP ring buffer ready.\n");
+
+        let vram_size = (gpu_info.vram_size_mb as u64) * 1024 * 1024;
+        psp::psp_load_toc(&soc, &mut psp_ring, pdev.as_ref(), &psp_fw, &discovery)?;
+
+        psp::psp_tmr_init(&soc, &mut psp_ring, vram_size, &discovery)?;
+        dev_info!(pdev, "PSP TMR setup complete.\n");
+
+        psp::psp_load_ip_firmware(&soc, &mut psp_ring, pdev.as_ref(), &psp_fw, &discovery)?;
+        dev_info!(pdev, "IP firmware loaded.\n");
 
         let bar_devres = bar.into_devres()?;
 
@@ -161,6 +172,7 @@ impl pci::Driver for RoxDriver {
             bar: bar_devres,
             gpu_info,
             discovery,
+            psp_ring,
         })
     }
 }

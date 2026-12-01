@@ -319,6 +319,12 @@ pub(crate) fn load_sos_firmware(
 }
 
 const PSP_FW_BUF_SIZE: usize = 0x10_0000; // 1MB staging buffer
+const PSP_TMR_SIZE: u64 = 0x40_0000; // 4MB default TMR size
+const PSP_TMR_ALIGNMENT: u64 = 0x10_0000; // 1MB alignment
+
+// MMHUB v4.1.0 registers for VRAM base addresses (dword offsets, seg 0).
+const MMMC_VM_FB_LOCATION_BASE: u32 = 0x0554;
+const MMMC_VM_FB_OFFSET: u32 = 0x04c7;
 const USEC_TIMEOUT: u32 = 100_000;
 
 fn copy_to_coherent(buf: &Coherent<'_, [u8]>, data: &[u8]) {
@@ -618,7 +624,6 @@ pub(crate) fn ring_create<'a>(
 
 const PSP_FENCE_TIMEOUT: u32 = 20000;
 
-#[allow(unused)]
 fn ring_submit(
     soc: &soc15::SocAccessor<'_>,
     ring: &mut PspRing<'_>,
@@ -675,7 +680,6 @@ fn ring_submit(
     Ok(())
 }
 
-#[allow(unused)]
 fn ring_wait_for_completion(ring: &PspRing<'_>) -> Result {
     let fence_ptr = ring.fence_buf.as_ptr().cast::<u32>();
 
@@ -695,11 +699,10 @@ fn ring_wait_for_completion(ring: &PspRing<'_>) -> Result {
     Err(ETIMEDOUT)
 }
 
-#[allow(unused)]
 pub(crate) fn psp_cmd_submit(
     soc: &soc15::SocAccessor<'_>,
     ring: &mut PspRing<'_>,
-    cmd: &psp_cmd::PspGfxCmdResp,
+    cmd: &mut psp_cmd::PspGfxCmdResp,
 ) -> Result<u32> {
     // Copy command to the DMA command buffer
     // SAFETY: No device access to cmd_buf until ring_submit writes the wptr.
@@ -716,14 +719,411 @@ pub(crate) fn psp_cmd_submit(
     ring_submit(soc, ring)?;
     ring_wait_for_completion(ring)?;
 
-    // Read response status from the command buffer
-    // SAFETY: PSP has finished writing; we read the response after fence completion.
-    let resp_status = unsafe {
-        let resp = ring.cmd_buf.as_ptr().cast::<psp_cmd::PspGfxCmdResp>();
-        (*resp).resp_status()
+    // Copy response back from DMA buffer so caller can read response fields.
+    // SAFETY: PSP has finished writing; we read after fence completion.
+    let resp_bytes = unsafe {
+        core::slice::from_raw_parts(
+            ring.cmd_buf.as_ptr().cast::<u8>(),
+            core::mem::size_of::<psp_cmd::PspGfxCmdResp>(),
+        )
     };
+    let cmd_dst = unsafe {
+        core::slice::from_raw_parts_mut(
+            cmd as *mut psp_cmd::PspGfxCmdResp as *mut u8,
+            core::mem::size_of::<psp_cmd::PspGfxCmdResp>(),
+        )
+    };
+    cmd_dst.copy_from_slice(resp_bytes);
 
-    Ok(resp_status)
+    Ok(cmd.resp_status())
+}
+
+fn psp_boot_time_tmr(discovery: &DiscoveryInfo) -> bool {
+    let Some(mp0) = discovery.find(HwIp::Mp0, 0) else {
+        return false;
+    };
+    matches!(
+        (mp0.version.major, mp0.version.minor),
+        (14, 0)
+    )
+}
+
+pub(crate) fn psp_autoload_supported(discovery: &DiscoveryInfo) -> bool {
+    let Some(mp0) = discovery.find(HwIp::Mp0, 0) else {
+        return false;
+    };
+    matches!(mp0.version.major, 13 | 14)
+}
+
+pub(crate) fn psp_load_toc(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    dev: &Device<Bound>,
+    psp_fw: &PspFirmware,
+    discovery: &DiscoveryInfo,
+) -> Result {
+    if !psp_autoload_supported(discovery) {
+        return Ok(());
+    }
+    if psp_fw.toc.size == 0 {
+        return Ok(());
+    }
+
+    let staging = Coherent::zeroed_slice(dev, PSP_FW_BUF_SIZE, GFP_KERNEL)?;
+    let toc_data = psp_fw
+        .sos_fw
+        .data()
+        .get(psp_fw.toc.offset..psp_fw.toc.offset + psp_fw.toc.size)
+        .ok_or(EINVAL)?;
+
+    copy_to_coherent(&staging, toc_data);
+
+    let mut cmd = psp_cmd::PspGfxCmdResp::new(psp_cmd::GFX_CMD_ID_LOAD_TOC);
+    cmd.set_load_toc(staging.dma_address(), psp_fw.toc.size as u32);
+
+    let status = psp_cmd_submit(soc, ring, &mut cmd)?;
+    if status != 0 {
+        // Some PSP firmware versions return a non-zero status even on
+        // success — the C driver only warns here (amdgpu_psp.c
+        // psp_cmd_submit_buf), so do not fail the boot.
+        pr_warn!("rox: LOAD_TOC returned status {:#x}, continuing\n", status);
+    }
+
+    let tmr_size = cmd.resp_tmr_size();
+    pr_info!("rox: TOC loaded ({} bytes), TMR size: {} bytes\n", psp_fw.toc.size, tmr_size);
+
+    Ok(())
+}
+
+pub(crate) fn psp_tmr_init(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    vram_size: u64,
+    discovery: &DiscoveryInfo,
+) -> Result {
+    if psp_boot_time_tmr(discovery) && psp_autoload_supported(discovery) {
+        pr_info!("rox: PSP boot-time TMR, skipping SETUP_TMR\n");
+        return Ok(());
+    }
+
+    let tmr_size = PSP_TMR_SIZE;
+
+    let fb_base = soc.rreg32(HwIp::Mmhub, 0, MMMC_VM_FB_LOCATION_BASE, 0)?;
+    let vram_mc_base = ((fb_base & 0x00FF_FFFF) as u64) << 24;
+
+    let fb_offset = soc.rreg32(HwIp::Mmhub, 0, MMMC_VM_FB_OFFSET, 0)?;
+    let vram_phys_base = ((fb_offset & 0x00FF_FFFF) as u64) << 24;
+
+    let tmr_offset = (vram_size - tmr_size) & !(PSP_TMR_ALIGNMENT - 1);
+    let tmr_mc_addr = vram_mc_base + tmr_offset;
+    let tmr_phys_addr = vram_phys_base + tmr_offset;
+
+    pr_info!(
+        "rox: TMR: {} bytes at MC {:#x}, phys {:#x}\n",
+        tmr_size, tmr_mc_addr, tmr_phys_addr
+    );
+
+    let mut cmd = psp_cmd::PspGfxCmdResp::new(psp_cmd::GFX_CMD_ID_SETUP_TMR);
+    cmd.set_setup_tmr(tmr_mc_addr, tmr_size as u32, tmr_phys_addr);
+
+    let status = psp_cmd_submit(soc, ring, &mut cmd)?;
+    if status != 0 {
+        // See LOAD_TOC above: the C driver only warns on non-zero status.
+        pr_warn!("rox: SETUP_TMR returned status {:#x}, continuing\n", status);
+    }
+
+    pr_info!("rox: PSP TMR setup complete\n");
+    Ok(())
+}
+
+// PSP firmware types for LOAD_IP_FW (psp_gfx_fw_type from psp_gfx_if.h).
+const GFX_FW_TYPE_RLC_G: u32 = 8;
+const GFX_FW_TYPE_RLC_RESTORE_LIST_GPM: u32 = 20;
+const GFX_FW_TYPE_RLC_RESTORE_LIST_SRM: u32 = 21;
+const GFX_FW_TYPE_RLC_RESTORE_LIST_CNTL: u32 = 22;
+const GFX_FW_TYPE_RLC_IRAM: u32 = 26;
+const GFX_FW_TYPE_RLC_DRAM: u32 = 48;
+const GFX_FW_TYPE_IMU_I: u32 = 68;
+const GFX_FW_TYPE_IMU_D: u32 = 69;
+const GFX_FW_TYPE_SDMA_RS64: u32 = 71;
+const GFX_FW_TYPE_REG_LIST: u32 = 67;
+const GFX_FW_TYPE_RS64_PFP: u32 = 87;
+const GFX_FW_TYPE_RS64_ME: u32 = 88;
+const GFX_FW_TYPE_RS64_MEC: u32 = 89;
+const GFX_FW_TYPE_RS64_PFP_P0_STACK: u32 = 90;
+#[expect(dead_code)]
+const GFX_FW_TYPE_RS64_PFP_P1_STACK: u32 = 91;
+const GFX_FW_TYPE_RS64_ME_P0_STACK: u32 = 92;
+#[expect(dead_code)]
+const GFX_FW_TYPE_RS64_ME_P1_STACK: u32 = 93;
+const GFX_FW_TYPE_RS64_MEC_P0_STACK: u32 = 94;
+const GFX_FW_TYPE_RS64_MEC_P1_STACK: u32 = 95;
+#[expect(dead_code)]
+const GFX_FW_TYPE_RS64_MEC_P2_STACK: u32 = 96;
+#[expect(dead_code)]
+const GFX_FW_TYPE_RS64_MEC_P3_STACK: u32 = 97;
+
+fn load_ip_fw_blob(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    data: &[u8],
+    fw_type: u32,
+    name: &str,
+) -> Result {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data.len() > PSP_FW_BUF_SIZE {
+        pr_err!("rox: firmware {} too large ({} bytes)\n", name, data.len());
+        return Err(EINVAL);
+    }
+    copy_to_coherent(staging, data);
+    let mut cmd = psp_cmd::PspGfxCmdResp::new(psp_cmd::GFX_CMD_ID_LOAD_IP_FW);
+    cmd.set_load_ip_fw(staging.dma_address(), data.len() as u32, fw_type);
+    let status = psp_cmd_submit(soc, ring, &mut cmd)?;
+    if status != 0 {
+        // The C driver only warns on a non-zero ucode load status on bare
+        // metal (amdgpu_psp.c psp_cmd_submit_buf) — some PSP fw versions do
+        // not clear the status field on success.
+        pr_warn!(
+            "rox: LOAD_IP_FW {} (type {}) returned status {:#x}, continuing\n",
+            name, fw_type, status
+        );
+    }
+    pr_info!("rox: loaded {} ({} bytes, type {})\n", name, data.len(), fw_type);
+    Ok(())
+}
+
+fn fw_slice(data: &[u8], offset: usize, size: usize) -> Result<&[u8]> {
+    data.get(offset..offset + size).ok_or(EINVAL)
+}
+
+fn load_sdma_fw(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    dev: &Device<Bound>,
+    sdma_ver: &IpVersion,
+) -> Result {
+    let name = CString::try_from_fmt(fmt!(
+        "amdgpu/sdma_{}_{}_{}.bin",
+        sdma_ver.major, sdma_ver.minor, sdma_ver.revision
+    ))?;
+    let fw = Firmware::request(&name, dev.as_ref())?;
+    let data = fw.data();
+    // sdma_firmware_header_v3_0: common(0x20) + feature(0x20) + offset(0x24) + size(0x28)
+    let ucode_offset = read_u32_le(data, 0x18)? as usize;
+    let ucode_size = read_u32_le(data, 0x28)? as usize;
+    let ucode = fw_slice(data, ucode_offset, ucode_size)?;
+    load_ip_fw_blob(soc, ring, staging, ucode, GFX_FW_TYPE_SDMA_RS64, "SDMA_RS64")
+}
+
+fn load_cp_rs64_fw(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    dev: &Device<Bound>,
+    gc_ver: &IpVersion,
+    suffix: &str,
+    ucode_type: u32,
+    stacks: &[(u32, &str)],
+    ucode_name: &str,
+) -> Result {
+    let name = CString::try_from_fmt(fmt!(
+        "amdgpu/gc_{}_{}_{}{}.bin",
+        gc_ver.major, gc_ver.minor, gc_ver.revision, suffix
+    ))?;
+    let fw = Firmware::request(&name, dev.as_ref())?;
+    let data = fw.data();
+    let ucode_offset = read_u32_le(data, 0x18)? as usize;
+    let ucode_size = read_u32_le(data, 0x24)? as usize;
+    let data_offset = read_u32_le(data, 0x30)? as usize;
+    let data_size = read_u32_le(data, 0x2C)? as usize;
+
+    let ucode = fw_slice(data, ucode_offset, ucode_size)?;
+    load_ip_fw_blob(soc, ring, staging, ucode, ucode_type, ucode_name)?;
+
+    let stack = fw_slice(data, data_offset, data_size)?;
+    for &(stack_type, stack_name) in stacks {
+        load_ip_fw_blob(soc, ring, staging, stack, stack_type, stack_name)?;
+    }
+    Ok(())
+}
+
+fn load_imu_fw(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    dev: &Device<Bound>,
+    gc_ver: &IpVersion,
+) -> Result {
+    let name = CString::try_from_fmt(fmt!(
+        "amdgpu/gc_{}_{}_{}_imu.bin",
+        gc_ver.major, gc_ver.minor, gc_ver.revision
+    ))?;
+    let fw = Firmware::request(&name, dev.as_ref())?;
+    let data = fw.data();
+    // imu_firmware_header_v1_0: common(0x20) + iram_size(0x20) + iram_offset(0x24)
+    //                           + dram_size(0x28) + dram_offset(0x2C)
+    let array_offset = read_u32_le(data, 0x18)? as usize;
+    let iram_size = read_u32_le(data, 0x20)? as usize;
+    let dram_size = read_u32_le(data, 0x28)? as usize;
+
+    let iram = fw_slice(data, array_offset, iram_size)?;
+    load_ip_fw_blob(soc, ring, staging, iram, GFX_FW_TYPE_IMU_I, "IMU_I")?;
+
+    let dram = fw_slice(data, array_offset + iram_size, dram_size)?;
+    load_ip_fw_blob(soc, ring, staging, dram, GFX_FW_TYPE_IMU_D, "IMU_D")
+}
+
+fn load_rlc_fw(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    staging: &Coherent<'_, [u8]>,
+    dev: &Device<Bound>,
+    gc_ver: &IpVersion,
+) -> Result {
+    let name = CString::try_from_fmt(fmt!(
+        "amdgpu/gc_{}_{}_{}_rlc.bin",
+        gc_ver.major, gc_ver.minor, gc_ver.revision
+    ))?;
+    let fw = Firmware::request(&name, dev.as_ref())?;
+    let data = fw.data();
+
+    let hdr_major = read_u16_le(data, 0x08)?;
+    let hdr_minor = read_u16_le(data, 0x0A)?;
+
+    if hdr_major < 2 {
+        pr_err!("rox: unsupported RLC header version {}.{}\n", hdr_major, hdr_minor);
+        return Err(EINVAL);
+    }
+
+    // rlc_firmware_header_v2_0: common(0x20) + 18 u32 fields = 0x68 bytes
+    // rlc_firmware_header_v2_1: v2_0(0x68) + direct_len(4) + 3*(ver,feat,size,off) = 0x9C
+    // rlc_firmware_header_v2_2: v2_1(0x9C) + iram(size,off) + dram(size,off) = 0xAC
+    if hdr_minor >= 1 && data.len() >= 0x9C {
+        let cntl_size = read_u32_le(data, 0x74)? as usize;
+        let cntl_offset = read_u32_le(data, 0x78)? as usize;
+        if cntl_size > 0 {
+            let cntl = fw_slice(data, cntl_offset, cntl_size)?;
+            load_ip_fw_blob(soc, ring, staging, cntl, GFX_FW_TYPE_RLC_RESTORE_LIST_CNTL, "RLC_CNTL")?;
+        }
+        let gpm_size = read_u32_le(data, 0x84)? as usize;
+        let gpm_offset = read_u32_le(data, 0x88)? as usize;
+        if gpm_size > 0 {
+            let gpm = fw_slice(data, gpm_offset, gpm_size)?;
+            load_ip_fw_blob(soc, ring, staging, gpm, GFX_FW_TYPE_RLC_RESTORE_LIST_GPM, "RLC_GPM")?;
+        }
+        let srm_size = read_u32_le(data, 0x94)? as usize;
+        let srm_offset = read_u32_le(data, 0x98)? as usize;
+        if srm_size > 0 {
+            let srm = fw_slice(data, srm_offset, srm_size)?;
+            load_ip_fw_blob(soc, ring, staging, srm, GFX_FW_TYPE_RLC_RESTORE_LIST_SRM, "RLC_SRM")?;
+        }
+    }
+
+    if hdr_minor >= 2 && data.len() >= 0xAC {
+        let iram_size = read_u32_le(data, 0x9C)? as usize;
+        let iram_offset = read_u32_le(data, 0xA0)? as usize;
+        if iram_size > 0 {
+            let iram = fw_slice(data, iram_offset, iram_size)?;
+            load_ip_fw_blob(soc, ring, staging, iram, GFX_FW_TYPE_RLC_IRAM, "RLC_IRAM")?;
+        }
+        let dram_size = read_u32_le(data, 0xA4)? as usize;
+        let dram_offset = read_u32_le(data, 0xA8)? as usize;
+        if dram_size > 0 {
+            let dram = fw_slice(data, dram_offset, dram_size)?;
+            load_ip_fw_blob(soc, ring, staging, dram, GFX_FW_TYPE_RLC_DRAM, "RLC_DRAM")?;
+        }
+    }
+
+    // Main RLC_G microcode (always loaded last, triggers AUTOLOAD_RLC after)
+    let rlc_offset = read_u32_le(data, 0x18)? as usize;
+    let rlc_size = read_u32_le(data, 0x14)? as usize;
+    let rlc = fw_slice(data, rlc_offset, rlc_size)?;
+    load_ip_fw_blob(soc, ring, staging, rlc, GFX_FW_TYPE_RLC_G, "RLC_G")
+}
+
+pub(crate) fn psp_load_ip_firmware(
+    soc: &soc15::SocAccessor<'_>,
+    ring: &mut PspRing<'_>,
+    dev: &Device<Bound>,
+    psp_fw: &PspFirmware,
+    discovery: &DiscoveryInfo,
+) -> Result {
+    let gc = discovery.find(HwIp::Gc, 0).ok_or(ENODEV)?;
+    let gc_ver = &gc.version;
+    let sdma = discovery.find(HwIp::Sdma0, 0).ok_or(ENODEV)?;
+    let sdma_ver = &sdma.version;
+
+    let staging = Coherent::zeroed_slice(dev, PSP_FW_BUF_SIZE, GFP_KERNEL)?;
+
+    pr_info!(
+        "rox: loading IP firmware for GC {}.{}.{}, SDMA {}.{}.{}\n",
+        gc_ver.major, gc_ver.minor, gc_ver.revision,
+        sdma_ver.major, sdma_ver.minor, sdma_ver.revision
+    );
+
+    // Load in ucode_id index order to match the C driver.
+    load_sdma_fw(soc, ring, &staging, dev, sdma_ver)?;
+
+    // PFP: ucode + P0 stack only (C driver PSP path only loads P0).
+    load_cp_rs64_fw(
+        soc, ring, &staging, dev, gc_ver, "_pfp",
+        GFX_FW_TYPE_RS64_PFP, &[
+            (GFX_FW_TYPE_RS64_PFP_P0_STACK, "RS64_PFP_P0_STACK"),
+        ],
+        "RS64_PFP",
+    )?;
+    // ME: ucode + P0 stack only (C driver PSP path only loads P0).
+    load_cp_rs64_fw(
+        soc, ring, &staging, dev, gc_ver, "_me",
+        GFX_FW_TYPE_RS64_ME, &[
+            (GFX_FW_TYPE_RS64_ME_P0_STACK, "RS64_ME_P0_STACK"),
+        ],
+        "RS64_ME",
+    )?;
+    // MEC: ucode + P0/P1 stacks (C driver PSP path loads P0+P1 only).
+    load_cp_rs64_fw(
+        soc, ring, &staging, dev, gc_ver, "_mec",
+        GFX_FW_TYPE_RS64_MEC, &[
+            (GFX_FW_TYPE_RS64_MEC_P0_STACK, "RS64_MEC_P0_STACK"),
+            (GFX_FW_TYPE_RS64_MEC_P1_STACK, "RS64_MEC_P1_STACK"),
+        ],
+        "RS64_MEC",
+    )?;
+
+    // IMU firmware (loaded before RLC in ucode_id order).
+    load_imu_fw(soc, ring, &staging, dev, gc_ver)?;
+
+    // RLC firmware (sub-sections + main RLC_G).
+    load_rlc_fw(soc, ring, &staging, dev, gc_ver)?;
+
+    // Trigger RLC autoload after RLC_G is loaded.
+    if psp_autoload_supported(discovery) {
+        pr_info!("rox: sending AUTOLOAD_RLC\n");
+        let mut cmd = psp_cmd::PspGfxCmdResp::new(psp_cmd::GFX_CMD_ID_AUTOLOAD_RLC);
+        let status = psp_cmd_submit(soc, ring, &mut cmd)?;
+        if status != 0 {
+            // See LOAD_IP_FW above: warn-only on bare metal, like the C driver.
+            pr_warn!("rox: AUTOLOAD_RLC returned status {:#x}, continuing\n", status);
+        }
+        pr_info!("rox: AUTOLOAD_RLC complete\n");
+    }
+
+    // Load the RL (register list) if the SOS binary carries one
+    // (mirrors psp_rl_load, which runs after the IP firmware loop).
+    if psp_fw.rl.size > 0 {
+        let rl_data = psp_fw
+            .sos_fw
+            .data()
+            .get(psp_fw.rl.offset..psp_fw.rl.offset + psp_fw.rl.size)
+            .ok_or(EINVAL)?;
+        load_ip_fw_blob(soc, ring, &staging, rl_data, GFX_FW_TYPE_REG_LIST, "REG_LIST")?;
+    }
+
+    Ok(())
 }
 
 fn log_components(fw: &PspFirmware, ver: &IpVersion) {

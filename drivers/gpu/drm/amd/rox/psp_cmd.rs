@@ -65,14 +65,53 @@ impl PspGfxCmdResp {
         cmd
     }
 
+    fn set_payload_u32(&mut self, offset: usize, val: u32) {
+        self.payload[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn get_payload_u32(&self, offset: usize) -> u32 {
+        u32::from_le_bytes([
+            self.payload[offset],
+            self.payload[offset + 1],
+            self.payload[offset + 2],
+            self.payload[offset + 3],
+        ])
+    }
+
     // Response status is at offset 864 in the full struct = offset 864 - 28 = 836 in payload.
     pub(crate) fn resp_status(&self) -> u32 {
-        u32::from_le_bytes([
-            self.payload[836],
-            self.payload[837],
-            self.payload[838],
-            self.payload[839],
-        ])
+        self.get_payload_u32(836)
+    }
+
+    // TMR size from LOAD_TOC response: psp_gfx_resp offset +16 = full struct 880 = payload 852.
+    pub(crate) fn resp_tmr_size(&self) -> u32 {
+        self.get_payload_u32(852)
+    }
+
+    // Payload fields for GFX_CMD_ID_LOAD_TOC (0x20).
+    pub(crate) fn set_load_toc(&mut self, addr: u64, size: u32) {
+        self.set_payload_u32(0, addr as u32);
+        self.set_payload_u32(4, (addr >> 32) as u32);
+        self.set_payload_u32(8, size);
+    }
+
+    // Payload fields for GFX_CMD_ID_SETUP_TMR (0x05).
+    pub(crate) fn set_setup_tmr(&mut self, buf_addr: u64, buf_size: u32, sys_addr: u64) {
+        self.set_payload_u32(0, buf_addr as u32);
+        self.set_payload_u32(4, (buf_addr >> 32) as u32);
+        self.set_payload_u32(8, buf_size);
+        // bit 1 = virt_phy_addr: both virtual and physical addresses provided
+        self.set_payload_u32(12, 0x2);
+        self.set_payload_u32(16, sys_addr as u32);
+        self.set_payload_u32(20, (sys_addr >> 32) as u32);
+    }
+
+    // Payload fields for GFX_CMD_ID_LOAD_IP_FW (0x06).
+    pub(crate) fn set_load_ip_fw(&mut self, addr: u64, size: u32, fw_type: u32) {
+        self.set_payload_u32(0, addr as u32);
+        self.set_payload_u32(4, (addr >> 32) as u32);
+        self.set_payload_u32(8, size);
+        self.set_payload_u32(12, fw_type);
     }
 }
 
