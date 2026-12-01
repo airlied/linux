@@ -321,7 +321,6 @@ fn append_const_fill(
 /// Submit CONST_FILL packets (dword mode) covering `runs` (byte offset,
 /// length in the destination object, mapped at GART base `dst_base`),
 /// then a fence and commit. Returns the fence sequence number.
-#[expect(dead_code)]
 pub(crate) fn sdma_fill(
     _soc: &soc15::SocAccessor<'_>,
     ring: &mut SdmaRing<'_>,
@@ -340,7 +339,6 @@ pub(crate) fn sdma_fill(
 /// DIAGNOSTIC: append a COPY_LINEAR (CPV=0 — CPV=1 raises an illegal
 /// command on this firmware) of 32 bytes from `src` to `dst`, plus a
 /// fence. Returns the fence sequence number.
-#[expect(dead_code)]
 pub(crate) fn sdma_copy_readback(
     ring: &mut SdmaRing<'_>,
     doorbell: crate::soc15::MmioRegion<'_>,

@@ -312,7 +312,6 @@ impl IhIrq {
     }
 
     /// Number of interrupt vectors processed so far.
-    #[expect(dead_code)]
     pub(crate) fn entries(&self) -> usize {
         self.entries_seen.load(Ordering::Relaxed)
     }

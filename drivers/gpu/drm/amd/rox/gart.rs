@@ -144,7 +144,6 @@ impl Gart {
     /// Map a set of physically-scattered pages (e.g. a shmem GEM object's
     /// sgt runs: `(dma address, byte length)`, page-aligned) at a fresh
     /// contiguous GART VA range. Returns the base GPU VA.
-    #[expect(dead_code)]
     pub(crate) fn map_scattered(
         &mut self,
         vram_io: crate::soc15::MmioRegion<'_>,

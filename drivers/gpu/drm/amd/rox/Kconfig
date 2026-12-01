@@ -4,6 +4,7 @@ config DRM_ROX
 	tristate "ROX (Rust AMD GFX11/12 GPU driver)"
 	depends on 64BIT && DRM && PCI && RUST && !CPU_BIG_ENDIAN
 	select DRM_ROX_TTM
+	select RUST_DRM_GEM_SHMEM_HELPER
 	help
 	  Experimental Rust DRM driver for AMD GFX11/12 GPUs.
 

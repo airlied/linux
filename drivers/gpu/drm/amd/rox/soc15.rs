@@ -15,7 +15,6 @@ pub(crate) type MmioRegion<'a> = Mmio<'a, Region>;
 /// `base` must point at a valid iomem mapping that stays mapped for the
 /// lifetime of the returned view's lifetime parameter (in practice: a
 /// devres-owned PCI BAR, valid for the whole bound scope of the device).
-#[expect(dead_code)]
 pub(crate) fn raw_mmio(base: usize, size: usize) -> Result<MmioRegion<'static>> {
     let raw = MmioRaw::new_region(base, size)?;
     // SAFETY: per the safety contract of this function.
