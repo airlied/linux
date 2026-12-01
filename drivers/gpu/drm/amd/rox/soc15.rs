@@ -55,7 +55,6 @@ impl<'a> SocAccessor<'a> {
         }
     }
 
-    #[expect(dead_code)]
     pub(crate) fn wreg32(
         &self,
         hw_ip: HwIp,

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use kernel::device::Device;
+use kernel::device::{Bound, Device};
+use kernel::dma::Coherent;
 use kernel::firmware::Firmware;
 use kernel::prelude::*;
 use kernel::str::CString;
+use kernel::time::Delta;
+use kernel::time::delay::fsleep;
 
 use crate::discovery::{DiscoveryInfo, HwIp, IpVersion};
+use crate::{psp_reg, soc15};
 
 // PSP firmware component types (from psp_gfx_if.h enum psp_fw_type)
 const PSP_FW_TYPE_PSP_SOS: u32 = 1;
@@ -312,6 +316,241 @@ pub(crate) fn load_sos_firmware(
     log_components(&fw, ver);
 
     Ok(fw)
+}
+
+const PSP_FW_BUF_SIZE: usize = 0x10_0000; // 1MB staging buffer
+const USEC_TIMEOUT: u32 = 100_000;
+
+fn copy_to_coherent(buf: &Coherent<'_, [u8]>, data: &[u8]) {
+    // SAFETY: No device access during this write (bootloader hasn't been told to read yet).
+    let slice = unsafe { buf.as_mut() };
+    slice.fill(0);
+    slice[..data.len()].copy_from_slice(data);
+}
+
+fn wait_for_reg(
+    soc: &soc15::SocAccessor<'_>,
+    reg: u32,
+    mask: u32,
+    expected: u32,
+) -> Result {
+    for _ in 0..USEC_TIMEOUT {
+        let val = soc.rreg32(HwIp::Mp0, 0, reg, 0)?;
+        if (val & mask) == expected {
+            return Ok(());
+        }
+        fsleep(Delta::from_micros(1));
+    }
+    Err(ETIMEDOUT)
+}
+
+/// Log the PSP mailbox state. Called early in probe, before any NBIO/MMHUB
+/// initialization, so we can tell whether our own writes affect the
+/// bootloader interface (C2PMSG_35 bit 31 = bootloader ready).
+pub(crate) fn log_bl_state(soc: &soc15::SocAccessor<'_>) {
+    let msg33 = soc
+        .rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_33, 0)
+        .unwrap_or(0xDEAD_BEEF);
+    let msg35 = soc
+        .rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_35, 0)
+        .unwrap_or(0xDEAD_BEEF);
+    pr_info!("rox: PSP initial state: C2PMSG_33={:#x} C2PMSG_35={:#x}\n", msg33, msg35);
+}
+
+fn wait_for_bootloader(
+    soc: &soc15::SocAccessor<'_>,
+) -> Result {
+    for _ in 0..10 {
+        if wait_for_reg(soc, psp_reg::C2PMSG_35, 0x8000_0000, 0x8000_0000).is_ok() {
+            return Ok(());
+        }
+    }
+    // Dump the PSP mailbox state — this distinguishes a fresh-boot "BL never
+    // ready" from a PSP stuck mid-command (e.g. a previous probe that sent
+    // LOAD_SOS and timed out during the handoff) or an already-booted SOS.
+    let msg33 = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_33, 0);
+    let msg35 = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_35, 0);
+    let msg36 = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_36, 0);
+    let sol = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_81, 0);
+    pr_err!(
+        "rox: PSP bootloader timeout waiting for ready (C2PMSG_33={:#x} 35={:#x} 36={:#x} SOL_81={:#x})\n",
+        msg33.unwrap_or(0xDEAD_BEEF),
+        msg35.unwrap_or(0xDEAD_BEEF),
+        msg36.unwrap_or(0xDEAD_BEEF),
+        sol.unwrap_or(0xDEAD_BEEF)
+    );
+    pr_err!(
+        "rox: PSP bootloader timeout (C2PMSG_33={:#x} 35={:#x} 36={:#x} SOL_81={:#x}) — the BL acked a command but never completed it, likely a firmware fetch problem (it needs a GPU virtual address for the staging buffer)\n",
+        msg33.unwrap_or(0xDEAD_BEEF),
+        msg35.unwrap_or(0xDEAD_BEEF),
+        msg36.unwrap_or(0xDEAD_BEEF),
+        sol.unwrap_or(0xDEAD_BEEF)
+    );
+    Err(ETIMEDOUT)
+}
+
+/// Pre-command bootloader wait. If the ready bit never comes but the IFWI
+/// side is alive (C2PMSG_33 bit 31, per amdgpu_discovery "IFWI init
+/// complete"), send the command anyway — the bootloader is a mailbox poller
+/// and may still process it; the strict post-command wait is the real gate.
+fn wait_for_bootloader_for_cmd(
+    soc: &soc15::SocAccessor<'_>,
+) -> Result {
+    for _ in 0..10 {
+        if wait_for_reg(soc, psp_reg::C2PMSG_35, 0x8000_0000, 0x8000_0000).is_ok() {
+            return Ok(());
+        }
+    }
+
+    if let Ok(msg33) = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_33, 0) {
+        if msg33 & 0x8000_0000 != 0 {
+            let msg35 = soc
+                .rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_35, 0)
+                .unwrap_or(0xDEAD_BEEF);
+            pr_warn!(
+                "rox: PSP BL ready bit not set (C2PMSG_35={:#x}) but IFWI is up — sending command anyway\n",
+                msg35
+            );
+            return Ok(());
+        }
+    }
+
+    // IFWI is not up either — the PSP is not responding at all.
+    wait_for_bootloader(soc)
+}
+
+fn is_sos_alive(soc: &soc15::SocAccessor<'_>) -> bool {
+    soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_81, 0)
+        .map(|v| v != 0)
+        .unwrap_or(false)
+}
+
+fn bootloader_load_component(
+    soc: &soc15::SocAccessor<'_>,
+    buf: &Coherent<'_, [u8]>,
+    fw_gpu_addr: u64,
+    fw_data: &[u8],
+    comp: &FwComponent,
+    cmd: u32,
+    name: &str,
+) -> Result {
+    if comp.size == 0 {
+        return Ok(());
+    }
+
+    if is_sos_alive(soc) {
+        return Ok(());
+    }
+
+    wait_for_bootloader_for_cmd(soc)?;
+
+    let data = fw_data
+        .get(comp.offset..comp.offset + comp.size)
+        .ok_or(EINVAL)?;
+    copy_to_coherent(buf, data);
+
+    // The bootloader fetches the firmware through the MMHUB, so it needs the
+    // GART (GPU virtual) address of the staging buffer — raw system DMA
+    // addresses only worked under the BIOS MMHUB state.
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_36, 0, (fw_gpu_addr >> 20) as u32)?;
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_35, 0, cmd)?;
+
+    wait_for_bootloader(soc)?;
+
+    pr_info!("rox: PSP loaded {} (version {:#x})\n", name, comp.fw_version);
+    Ok(())
+}
+
+fn bootloader_load_sos(
+    soc: &soc15::SocAccessor<'_>,
+    buf: &Coherent<'_, [u8]>,
+    fw_gpu_addr: u64,
+    fw_data: &[u8],
+    comp: &FwComponent,
+) -> Result {
+    if comp.size == 0 {
+        pr_err!("rox: PSP SOS firmware component missing\n");
+        return Err(EINVAL);
+    }
+
+    if is_sos_alive(soc) {
+        pr_info!("rox: PSP SOS already running\n");
+        return Ok(());
+    }
+
+    wait_for_bootloader_for_cmd(soc)?;
+
+    let data = fw_data
+        .get(comp.offset..comp.offset + comp.size)
+        .ok_or(EINVAL)?;
+    copy_to_coherent(buf, data);
+
+    let sol_before = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_81, 0)?;
+
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_36, 0, (fw_gpu_addr >> 20) as u32)?;
+    soc.wreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_35, 0, psp_reg::PSP_BL_LOAD_SOSDRV)?;
+
+    fsleep(Delta::from_millis(20));
+
+    // Wait for sign-of-life to change (SOS booted).
+    for _ in 0..USEC_TIMEOUT {
+        let val = soc.rreg32(HwIp::Mp0, 0, psp_reg::C2PMSG_81, 0)?;
+        if val != sol_before {
+            pr_info!("rox: PSP SOS booted (SOL={:#x})\n", val);
+            return Ok(());
+        }
+        fsleep(Delta::from_micros(1));
+    }
+
+    pr_err!("rox: PSP SOS boot timeout\n");
+    Err(ETIMEDOUT)
+}
+
+pub(crate) fn boot_psp(
+    soc: &soc15::SocAccessor<'_>,
+    dev: &Device<Bound>,
+    psp_fw: &PspFirmware,
+) -> Result {
+    let buf = Coherent::zeroed_slice(dev, PSP_FW_BUF_SIZE, GFP_KERNEL)?;
+
+    // The whole PSP phase runs under the untouched AGESA MMHUB state
+    // (ctx0 disabled = passthrough), so the bootloader fetches the firmware
+    // at the staging buffer's raw DMA address. C2PMSG_36 carries the address
+    // in MB units, so the allocation must be 1MB-aligned.
+    if buf.dma_address() & 0xF_FFFF != 0 {
+        pr_err!(
+            "rox: PSP BL staging buffer at misaligned DMA {:#x}\n",
+            buf.dma_address()
+        );
+        return Err(EINVAL);
+    }
+    let fw_gpu_addr = buf.dma_address();
+    pr_info!("rox: PSP BL staging at {:#x} (DMA {:#x})\n", fw_gpu_addr, buf.dma_address());
+
+    let fw_data = psp_fw.sos_fw.data();
+
+    let components: &[(&FwComponent, u32, &str)] = &[
+        (&psp_fw.kdb, psp_reg::PSP_BL_LOAD_KEY_DB, "KDB"),
+        (&psp_fw.spl, psp_reg::PSP_BL_LOAD_SPL, "SPL"),
+        (&psp_fw.sys_drv, psp_reg::PSP_BL_LOAD_SYSDRV, "SYS_DRV"),
+        (&psp_fw.soc_drv, psp_reg::PSP_BL_LOAD_SOC_DRV, "SOC_DRV"),
+        (&psp_fw.intf_drv, psp_reg::PSP_BL_LOAD_INTF_DRV, "INTF_DRV"),
+        (&psp_fw.dbg_drv, psp_reg::PSP_BL_LOAD_DBG_DRV, "DBG_DRV"),
+        (&psp_fw.ras_drv, psp_reg::PSP_BL_LOAD_RAS_DRV, "RAS_DRV"),
+        (
+            &psp_fw.ipkeymgr_drv,
+            psp_reg::PSP_BL_LOAD_IPKEYMGR_DRV,
+            "IPKEYMGR_DRV",
+        ),
+    ];
+
+    for &(comp, cmd, name) in components {
+        bootloader_load_component(soc, &buf, fw_gpu_addr, fw_data, comp, cmd, name)?;
+    }
+
+    bootloader_load_sos(soc, &buf, fw_gpu_addr, fw_data, &psp_fw.sos)?;
+
+    Ok(())
 }
 
 fn log_components(fw: &PspFirmware, ver: &IpVersion) {

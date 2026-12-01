@@ -117,11 +117,17 @@ impl pci::Driver for RoxDriver {
         }
 
         let soc = soc15::SocAccessor::new(bar_view, &discovery)?;
+        // Log the PSP bootloader state before any NBIO/MMHUB initialization
+        // so we can tell whether our own early writes affect it.
+        psp::log_bl_state(&soc);
         let strap0 = soc.rreg32(HwIp::Nbio, 0, 0x0000, 2)?;
         dev_info!(pdev, "NBIO strap0: {:#x}\n", strap0);
 
-        let _psp_fw = psp::load_sos_firmware(pdev.as_ref(), &discovery)?;
+        let psp_fw = psp::load_sos_firmware(pdev.as_ref(), &discovery)?;
         dev_info!(pdev, "PSP SOS firmware parsed successfully.\n");
+
+        psp::boot_psp(&soc, pdev.as_ref(), &psp_fw)?;
+        dev_info!(pdev, "PSP booted successfully.\n");
 
         let bar_devres = bar.into_devres()?;
 

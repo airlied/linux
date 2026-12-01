@@ -8,7 +8,6 @@ mod file;
 mod gem;
 mod gpu;
 mod psp;
-#[allow(unused)]
 mod psp_reg;
 mod regs;
 mod soc15;
