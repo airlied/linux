@@ -143,6 +143,8 @@ impl pci::Driver for RoxDriver {
         psp::psp_load_ip_firmware(&soc, &mut psp_ring, pdev.as_ref(), &psp_fw, &discovery)?;
         dev_info!(pdev, "IP firmware loaded.\n");
 
+        psp::smu_disable_gfxoff(&soc)?;
+
         let bar_devres = bar.into_devres()?;
 
         let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;

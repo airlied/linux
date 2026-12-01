@@ -1202,6 +1202,68 @@ pub(crate) fn psp_load_ip_firmware(
     Ok(())
 }
 
+// SMU message interface registers (HwIp::Mp1, base_idx=1).
+const SMU_MSG_REG: u32 = 0x0082; // MP1_SMN_C2PMSG_66
+const SMU_ARG_REG: u32 = 0x0092; // MP1_SMN_C2PMSG_82
+const SMU_RESP_REG: u32 = 0x009a; // MP1_SMN_C2PMSG_90
+
+// The C driver uses adev->usec_timeout * 20 for SMU messages
+// (smu_v14_0_0_ppt ctl->default_timeout) = 2 seconds.
+const SMU_TIMEOUT_US: u32 = 2_000_000;
+
+const PPSMC_MSG_SET_ALLOWED_FEATURE_MASK_LOW: u32 = 0x04;
+const PPSMC_MSG_SET_ALLOWED_FEATURE_MASK_HIGH: u32 = 0x05;
+const PPSMC_MSG_ENABLE_ALL_SMU_FEATURES: u32 = 0x06;
+const PPSMC_MSG_DISALLOW_GFX_OFF: u32 = 0x29;
+
+fn smu_send_msg(
+    soc: &soc15::SocAccessor<'_>,
+    msg: u32,
+    param: u32,
+) -> Result<u32> {
+    soc.wreg32(HwIp::Mp1, 0, SMU_RESP_REG, 1, 0)?;
+    soc.wreg32(HwIp::Mp1, 0, SMU_ARG_REG, 1, param)?;
+    soc.wreg32(HwIp::Mp1, 0, SMU_MSG_REG, 1, msg)?;
+
+    for _ in 0..SMU_TIMEOUT_US {
+        let resp = soc.rreg32(HwIp::Mp1, 0, SMU_RESP_REG, 1)?;
+        if resp != 0 {
+            return Ok(resp);
+        }
+        fsleep(Delta::from_micros(1));
+    }
+    pr_err!("rox: SMU message {:#x} timeout\n", msg);
+    Err(ETIMEDOUT)
+}
+
+pub(crate) fn smu_disable_gfxoff(
+    soc: &soc15::SocAccessor<'_>,
+) -> Result {
+    // Enable all SMU features (including GFX DPM clocks).
+    // The autoload can't complete until SMU enables GFX clocks.
+    // NOTE: the C driver sends the allowed-feature mask HIGH first, then LOW
+    // (smu_v14_0_set_allowed_mask) with a pptable-derived mask; rox has no
+    // pptable support so it uses an all-ones mask. DisallowGfxOff is also
+    // rox-specific: the C driver manages gfxoff dynamically, but rox polls
+    // MMIO registers throughout and must keep the GFX block powered.
+    smu_send_msg(soc, PPSMC_MSG_SET_ALLOWED_FEATURE_MASK_HIGH, 0xFFFF_FFFF)?;
+    smu_send_msg(soc, PPSMC_MSG_SET_ALLOWED_FEATURE_MASK_LOW, 0xFFFF_FFFF)?;
+    let resp = smu_send_msg(soc, PPSMC_MSG_ENABLE_ALL_SMU_FEATURES, 0)?;
+    if resp != 1 {
+        pr_err!("rox: EnableAllSmuFeatures failed (resp={:#x})\n", resp);
+        return Err(EIO);
+    }
+    pr_info!("rox: SMU features enabled\n");
+
+    let resp = smu_send_msg(soc, PPSMC_MSG_DISALLOW_GFX_OFF, 0)?;
+    if resp != 1 {
+        pr_err!("rox: DisallowGfxOff failed (resp={:#x})\n", resp);
+        return Err(EIO);
+    }
+    pr_info!("rox: GFXOFF disabled via SMU\n");
+    Ok(())
+}
+
 fn log_components(fw: &PspFirmware, ver: &IpVersion) {
     let components: &[(&str, &FwComponent)] = &[
         ("SOS", &fw.sos),
