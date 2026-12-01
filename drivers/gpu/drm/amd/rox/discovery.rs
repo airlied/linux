@@ -156,7 +156,6 @@ impl DiscoveryInfo {
         self.find(hw_ip, instance).map(|b| b.version.pack())
     }
 
-    #[expect(unused)]
     pub(crate) fn base_address(&self, hw_ip: HwIp, instance: u8, segment: usize) -> Option<u32> {
         self.find(hw_ip, instance)
             .and_then(|b| b.base_addresses.get(segment).copied())
@@ -219,7 +218,7 @@ impl<'a> BinaryReader<'a> {
 }
 
 fn read_vram_indirect(
-    io: &kernel::io::Mmio<'_, kernel::io::Region>,
+    io: &crate::soc15::MmioRegion<'_>,
     offset: u64,
     len: usize,
 ) -> Result<KVec<u8>> {
@@ -406,7 +405,7 @@ fn parse_ip_blocks(
 }
 
 pub(crate) fn parse_discovery(
-    io: &kernel::io::Mmio<'_, kernel::io::Region>,
+    io: &crate::soc15::MmioRegion<'_>,
     vram_size_mb: u32,
 ) -> Result<KBox<DiscoveryInfo>> {
     let vram_offset = ((vram_size_mb as u64) << 20)

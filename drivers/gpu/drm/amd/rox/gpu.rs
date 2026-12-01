@@ -9,7 +9,7 @@ pub(crate) struct GpuInfo {
 }
 
 impl GpuInfo {
-    pub(crate) fn new(io: &kernel::io::Mmio<'_, kernel::io::Region>) -> Result<Self> {
+    pub(crate) fn new(io: &crate::soc15::MmioRegion<'_>) -> Result<Self> {
         let vram_size_mb = regs::RCC_CONFIG_MEMSIZE.read(io)?;
 
         Ok(Self { vram_size_mb })

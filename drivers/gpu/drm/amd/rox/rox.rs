@@ -8,6 +8,7 @@ mod file;
 mod gem;
 mod gpu;
 mod regs;
+mod soc15;
 
 use crate::driver::RoxDriver;
 

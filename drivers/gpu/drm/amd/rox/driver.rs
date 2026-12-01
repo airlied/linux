@@ -14,7 +14,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, file::RoxFile, gem::RoxObject, gpu::GpuInfo};
+use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gpu::GpuInfo, soc15};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -115,6 +115,10 @@ impl pci::Driver for RoxDriver {
                 block.version.revision
             );
         }
+
+        let soc = soc15::SocAccessor::new(bar_view, &discovery)?;
+        let strap0 = soc.rreg32(HwIp::Nbio, 0, 0x0000, 2)?;
+        dev_info!(pdev, "NBIO strap0: {:#x}\n", strap0);
 
         let bar_devres = bar.into_devres()?;
 
