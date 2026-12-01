@@ -16,7 +16,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, fence, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, ih, psp, soc15, ttm};
+use crate::{discovery, discovery::HwIp, fence, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, ih, psp, sdma, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -47,6 +47,8 @@ pub(crate) struct RoxPciData<'bound> {
     ih_irq: Arc<irq::Registration<'bound, ih::IhIrq>>,
     #[expect(unused)]
     fence: Pin<KBox<fence::FenceDriver<'bound>>>,
+    #[expect(unused)]
+    sdma_ring: sdma::SdmaRing<'bound>,
     #[expect(unused)]
     gpu_info: GpuInfo,
     #[expect(unused)]
@@ -217,6 +219,24 @@ impl pci::Driver for RoxDriver {
         ih::ih_enable_intr(&soc)?;
         dev_info!(pdev, "IH IRQ registered.\n");
 
+        // SDMA hw_init (C: sdma_v7_0_start after the GC block).
+        let mut sdma_ring = {
+            let num_sdma = discovery
+                .ip_blocks
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b.hw_ip,
+                        HwIp::Sdma0 | HwIp::Sdma1 | HwIp::Sdma2 | HwIp::Sdma3
+                    )
+                })
+                .count() as u32;
+            sdma::sdma_init(&soc, pdev.as_ref(), vram_view, &mut gart, num_sdma)?
+        };
+        dev_info!(pdev, "SDMA ring initialized.\n");
+
+        sdma::sdma_ring_test(&soc, &mut gart, vram_view, gmc_info.vram_start, &mut sdma_ring, doorbell_view, "post-GFX-init", &fence)?;
+
         let bar_devres = bar.into_devres()?;
         let doorbell_devres = doorbell_bar.into_devres()?;
         let vram_devres = vram_bar.into_devres()?;
@@ -252,6 +272,7 @@ impl pci::Driver for RoxDriver {
             ih,
             ih_irq,
             fence,
+            sdma_ring,
             gpu_info,
             discovery,
             psp_ring,

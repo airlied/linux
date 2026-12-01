@@ -118,7 +118,6 @@ impl Gart {
 
     /// Map a VRAM page (MC address `mc_addr`) at a fresh GART VA with a
     /// VRAM PTE (no SYSTEM bit) — for testing engine→VRAM writes.
-    #[expect(dead_code)]
     pub(crate) fn map_vram_page(
         &mut self,
         vram_io: crate::soc15::MmioRegion<'_>,
@@ -187,7 +186,6 @@ impl Gart {
     /// Repoint the PTE for an already-mapped `gpu_addr` at a different VRAM
     /// MC page (diagnostics: makes the engine fetch known VRAM content
     /// through the existing GART VA).
-    #[expect(dead_code)]
     pub(crate) fn repoint(
         &mut self,
         vram_io: crate::soc15::MmioRegion<'_>,
@@ -210,7 +208,6 @@ impl Gart {
     /// NOTE: MM_INDEX addresses are 0-based VRAM offsets (see C's
     /// `amdgpu_device_mm_access`), NOT MC addresses — the table's BAR0
     /// offset doubles as its MM_INDEX address.
-    #[expect(dead_code)]
     pub(crate) fn read_pte_soc(
         &self,
         soc: &crate::soc15::SocAccessor<'_>,

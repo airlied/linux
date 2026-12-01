@@ -188,6 +188,14 @@ const BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL: u32 = 0x012d;
 const BIF_BX0_REMAP_HDP_REG_FLUSH_CNTL: u32 = 0x012e;
 // RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN, BIF_DOORBELL_APER_EN is bit 0.
 const RCC_DOORBELL_APER_EN: u32 = 0x00c0;
+// GDC S2A (system-to-atomic) doorbell routing entries
+// (nbif_v6_3_1_{gc_doorbell_init,sdma_doorbell_range}).
+#[expect(dead_code)]
+const GDC_S2A0_S2A_DOORBELL_ENTRY_0_CTRL: u32 = 0x01cb;
+const GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL: u32 = 0x01cd;
+#[expect(dead_code)]
+const GDC_S2A0_S2A_DOORBELL_ENTRY_3_CTRL: u32 = 0x01ce;
+
 // NBIO segment 5 registers:
 // BIF_BX1_PCIE_INDEX2/PCIE_DATA2 — general SMN indirect window.
 const BIF_BX1_PCIE_INDEX2: u32 = 0x800e;
@@ -229,4 +237,28 @@ pub(crate) fn soc_common_init(soc: &SocAccessor<'_>) -> Result {
     )?;
 
     Ok(())
+}
+
+/// Route the SDMA doorbells through GDC S2A entry 2
+/// (mirrors nbif_v6_3_1_sdma_doorbell_range). `doorbell_index` and
+/// `doorbell_size` are in doorbell dwords.
+pub(crate) fn sdma_doorbell_range(
+    soc: &SocAccessor<'_>,
+    use_doorbell: bool,
+    doorbell_index: u32,
+    doorbell_size: u32,
+) -> Result {
+    let mut val = soc.rreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL, 2)?;
+
+    if use_doorbell {
+        val |= 1; // S2A_DOORBELL_PORT2_ENABLE
+        val = (val & !0x3E) | (0xe << 1); // S2A_DOORBELL_PORT2_AWID = 0xe
+        val = (val & !0x0001_FF80) | (doorbell_index << 7); // RANGE_OFFSET
+        val = (val & !0x01FE_0000) | (doorbell_size << 17); // RANGE_SIZE
+        val = (val & !0xF000_0000) | (0x3 << 28); // AWADDR_31_28_VALUE
+    } else {
+        val &= !0x01FE_0000; // RANGE_SIZE = 0
+    }
+
+    soc.wreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL, 2, val)
 }

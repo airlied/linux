@@ -46,7 +46,6 @@ pub(crate) struct FenceDriver<'a> {
     cond: CondVar,
 }
 
-#[expect(dead_code)]
 impl<'a> FenceDriver<'a> {
     pub(crate) fn new(
         dev: &'a Device<Bound>,
@@ -114,6 +113,7 @@ impl<'a> FenceDriver<'a> {
 
     /// Debug read of a dword in the fence buffer (diagnostics: the GPU
     /// readback scratch area lives at offset 0x100).
+    #[expect(dead_code)]
     pub(crate) fn debug_read32(&self, off: usize) -> u32 {
         unsafe {
             core::ptr::read_volatile(

@@ -427,7 +427,6 @@ const MMVM_L2_BANK_SELECT_RESERVED_CID2: u32 = 0x0500;
 /// MC address of the scratch VRAM page used for engine-write diagnostics:
 /// vram_start + 256MB, well away from the GART table at +128MB and the
 /// discovery TMR at the top of VRAM.
-#[expect(dead_code)]
 pub(crate) fn vram_probe_mc(vram_start: u64) -> u64 {
     vram_start + (256 << 20)
 }
