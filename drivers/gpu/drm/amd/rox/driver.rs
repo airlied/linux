@@ -126,6 +126,7 @@ impl pci::Driver for RoxDriver {
         // Log the PSP bootloader state before any NBIO/MMHUB initialization
         // so we can tell whether our own early writes affect it.
         psp::log_bl_state(&soc);
+        soc15::soc_common_init(&soc)?;
         let strap0 = soc.rreg32(HwIp::Nbio, 0, 0x0000, 2)?;
         dev_info!(pdev, "NBIO strap0: {:#x}\n", strap0);
 
