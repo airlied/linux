@@ -13,27 +13,22 @@ pub(crate) struct SocAccessor<'a> {
     discovery: &'a DiscoveryInfo,
     pcie_index_byte: usize,
     pcie_data_byte: usize,
-    // Read by the (currently dead) PCIE_PORT accessors below.
-    rsmu_index_byte: usize,
-    rsmu_data_byte: usize,
 }
 
 impl<'a> SocAccessor<'a> {
     pub(crate) fn new(io: MmioRegion<'a>, discovery: &'a DiscoveryInfo) -> Result<Self> {
-        // General out-of-BAR fallback window: BIF_BX1_PCIE_INDEX2/PCIE_DATA2
-        // (NBIO segment 5, dwords 0x800e/0x800f) — this is what the C driver's
-        // amdgpu_device_rreg falls back to (amdgpu_device_indirect_rreg).
-        let nbio_seg5_base = discovery
-            .base_address(HwIp::Nbio, 0, 5)
+        let nbio_seg1_base = discovery
+            .base_address(HwIp::Nbio, 0, 1)
             .ok_or(ENODEV)? as usize;
+
+        let pcie_index_byte = nbio_seg1_base * 4;
+        let pcie_data_byte = (nbio_seg1_base + 1) * 4;
 
         Ok(Self {
             io,
             discovery,
-            pcie_index_byte: (nbio_seg5_base + BIF_BX1_PCIE_INDEX2 as usize) * 4,
-            pcie_data_byte: (nbio_seg5_base + BIF_BX1_PCIE_DATA2 as usize) * 4,
-            rsmu_index_byte: (nbio_seg5_base + BIF_BX_PF1_RSMU_INDEX as usize) * 4,
-            rsmu_data_byte: (nbio_seg5_base + BIF_BX_PF1_RSMU_DATA as usize) * 4,
+            pcie_index_byte,
+            pcie_data_byte,
         })
     }
 
@@ -88,49 +83,15 @@ impl<'a> SocAccessor<'a> {
         self.discovery.base_address(hw_ip, instance, segment)
     }
 
-    // The indirect windows take SMN byte addresses (the C driver passes
-    // reg * 4 to both amdgpu_device_indirect_rreg and the PCIE_PORT helpers).
     fn rreg32_pcie(&self, dword_addr: usize) -> Result<u32> {
-        self.io.try_write32((dword_addr * 4) as u32, self.pcie_index_byte)?;
+        self.io.try_write32(dword_addr as u32, self.pcie_index_byte)?;
         let _ = self.io.try_read32(self.pcie_index_byte)?;
         self.io.try_read32(self.pcie_data_byte)
     }
 
     fn wreg32_pcie(&self, dword_addr: usize, value: u32) -> Result {
-        self.io.try_write32((dword_addr * 4) as u32, self.pcie_index_byte)?;
+        self.io.try_write32(dword_addr as u32, self.pcie_index_byte)?;
         let _ = self.io.try_read32(self.pcie_index_byte)?;
         self.io.try_write32(value, self.pcie_data_byte)
     }
-
-    /// Read a register through the PCIE_PORT (RSMU) window
-    /// (mirrors amdgpu_device_pcie_port_rreg). Currently unused — the NBIF
-    /// 6.3.1 doorbell routing registers are directly MMIO-mapped — but kept
-    /// for future out-of-BAR GDC register access.
-    #[expect(dead_code)]
-    pub(crate) fn rreg32_pcie_port(&self, dword_addr: usize) -> Result<u32> {
-        self.io.try_write32((dword_addr * 4) as u32, self.rsmu_index_byte)?;
-        let _ = self.io.try_read32(self.rsmu_index_byte)?;
-        self.io.try_read32(self.rsmu_data_byte)
-    }
-
-    /// Write a register through the PCIE_PORT (RSMU) window
-    /// (mirrors amdgpu_device_pcie_port_wreg).
-    #[expect(dead_code)]
-    pub(crate) fn wreg32_pcie_port(&self, dword_addr: usize, value: u32) -> Result {
-        self.io.try_write32((dword_addr * 4) as u32, self.rsmu_index_byte)?;
-        let _ = self.io.try_read32(self.rsmu_index_byte)?;
-        self.io.try_write32(value, self.rsmu_data_byte)
-    }
 }
-
-// NBIF v6.3.1 register offsets — the NBIO found on GC 12.0.x parts
-// (nbif_v6_3_1.c is the C reference). All at NBIO instance 0; the segment
-// (discovery base index) is noted per group.
-
-// NBIO segment 5 registers:
-// BIF_BX1_PCIE_INDEX2/PCIE_DATA2 — general SMN indirect window.
-const BIF_BX1_PCIE_INDEX2: u32 = 0x800e;
-const BIF_BX1_PCIE_DATA2: u32 = 0x800f;
-// BIF_BX_PF1_RSMU_INDEX/RSMU_DATA — PCIE_PORT window.
-const BIF_BX_PF1_RSMU_INDEX: u32 = 0x8014;
-const BIF_BX_PF1_RSMU_DATA: u32 = 0x8015;
