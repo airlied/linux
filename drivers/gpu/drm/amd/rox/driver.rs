@@ -14,7 +14,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gfx, gmc, gpu::GpuInfo, psp, sdma, soc15, ttm};
+use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, psp, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -27,20 +27,24 @@ pub(crate) struct RoxPciData<'bound> {
     drm: ARef<RoxDevice>,
     #[expect(unused)]
     reg: Pin<KBox<drm::Registration<'bound, RoxDrmDriver>>>,
-    /// The devres BAR guard. Dropping a Devres revokes and releases the
-    /// BAR mapping — it must stay alive for the whole binding.
+    /// The devres BAR guards. Dropping a Devres revokes and releases the
+    /// BAR mapping — they MUST stay alive for the whole binding.
     #[expect(unused)]
     bar: pci::DevresBar,
+    #[expect(unused)]
+    doorbell_bar: pci::DevresBar,
+    #[expect(unused)]
+    vram_bar: pci::DevresBar,
+    /// The GART page table must stay alive as long as the GPU uses GART
+    /// translations.
+    #[expect(unused)]
+    gart: crate::gart::Gart,
     #[expect(unused)]
     gpu_info: GpuInfo,
     #[expect(unused)]
     discovery: KBox<discovery::DiscoveryInfo>,
     #[expect(unused)]
     psp_ring: psp::PspRing<'bound>,
-    #[expect(unused)]
-    sdma_ring: sdma::SdmaRing<'bound>,
-    #[expect(unused)]
-    gfx_ring: gfx::GfxRing<'bound>,
 }
 
 /// DRM registration data (what the ioctls get alongside the device).
@@ -139,12 +143,19 @@ impl pci::Driver for RoxDriver {
         let mut psp_ring = psp::ring_create(&soc, pdev.as_ref())?;
         dev_info!(pdev, "PSP ring buffer ready.\n");
 
-        // GMC must be initialized before PSP firmware loading.
-        // The RLC autoload accesses firmware in TMR through MMHUB.
-        let gmc_info = gmc::gmc_init(&soc, gpu_info.vram_size_mb)?;
+        // The GART page table lives in VRAM (written through BAR0);
+        // gmc_init only records the table location — the whole PSP phase
+        // below runs under the untouched AGESA MMHUB state (ctx0
+        // disabled = passthrough), which is the configuration the PSP
+        // bootloader and TOS provably work in.
+        let vram_bar = pdev.iomap_region(0, c"rox_vram")?;
+        let vram_view = vram_bar.as_view();
+        let doorbell_bar = pdev.iomap_region(2, c"rox_doorbell")?;
+        let (gmc_info, gart) =
+            gmc::gmc_init(&soc, vram_view, gpu_info.vram_size_mb)?;
         dev_info!(
             pdev,
-            "GMC initialized: VRAM MC {:#x}-{:#x}\n",
+            "GMC info: VRAM MC {:#x}-{:#x}\n",
             gmc_info.vram_start,
             gmc_info.vram_end
         );
@@ -162,17 +173,17 @@ impl pci::Driver for RoxDriver {
 
         gmc::wait_for_rlc_autoload(&soc)?;
 
-        let mut sdma_ring = sdma::sdma_init(&soc, pdev.as_ref())?;
-        dev_info!(pdev, "SDMA ring initialized.\n");
+        // The PSP phase is complete — program both hubs with our GART
+        // (C's gmc hw_init enables BOTH hubs before any engine runs).
+        gmc::mmhub_program(&soc, &gmc_info, &gart)?;
+        dev_info!(pdev, "MMHUB programmed.\n");
 
-        sdma::sdma_ring_test(&soc, &mut sdma_ring)?;
-
-        let mut gfx_ring = gfx::gfx_init(&soc, pdev.as_ref())?;
-        dev_info!(pdev, "GFX KIQ ring initialized.\n");
-
-        gfx::gfx_ring_test(&soc, &mut gfx_ring)?;
+        gmc::gfxhub_init(&soc, &gmc_info, &gart)?;
+        dev_info!(pdev, "GFXHUB programmed.\n");
 
         let bar_devres = bar.into_devres()?;
+        let doorbell_devres = doorbell_bar.into_devres()?;
+        let vram_devres = vram_bar.into_devres()?;
 
         let drm_dev = drm::UnregisteredDevice::<RoxDrmDriver>::new(pdev)?;
 
@@ -199,11 +210,12 @@ impl pci::Driver for RoxDriver {
             drm: reg.device().into(),
             reg,
             bar: bar_devres,
+            doorbell_bar: doorbell_devres,
+            vram_bar: vram_devres,
+            gart,
             gpu_info,
             discovery,
             psp_ring,
-            sdma_ring,
-            gfx_ring,
         })
     }
 }

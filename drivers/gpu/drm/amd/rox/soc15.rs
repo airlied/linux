@@ -87,6 +87,34 @@ impl<'a> SocAccessor<'a> {
         self.discovery.base_address(hw_ip, instance, segment)
     }
 
+    /// HDP flush through the NBIO MMIO remap hole
+    /// (mirrors amdgpu_hdp_generic_flush on NBIO v7.11).
+    pub(crate) fn hdp_flush(&self) -> Result {
+        self.io.try_write32(0, MMIO_REG_HOLE_OFFSET)
+    }
+
+    /// Read a dword from VRAM through the MM_INDEX/MM_DATA window. The
+    /// address is a 0-based VRAM offset (like C's `amdgpu_device_mm_access`
+    /// and our discovery reads), NOT an MC address. Note: writes through
+    /// this window do NOT reach VRAM on this part (they read back as
+    /// zero), so it is read-only in practice; use the BAR0 aperture for
+    /// writes.
+    pub(crate) fn vram_read32(&self, vram_off: u64) -> Result<u32> {
+        self.io.try_write32((vram_off as u32) | 0x8000_0000, 0x0)?; // MM_INDEX
+        self.io.try_write32((vram_off >> 31) as u32, 0x18)?; // MM_INDEX_HI
+        self.io.try_read32(0x4) // MM_DATA
+    }
+
+    /// Write a dword to VRAM (MC address) through the MM_INDEX/MM_DATA
+    /// window — does not work on this part (see `vram_read32`); kept for
+    /// future experimentation.
+    #[expect(dead_code)]
+    pub(crate) fn vram_write32(&self, mc_addr: u64, val: u32) -> Result {
+        self.io.try_write32((mc_addr as u32) | 0x8000_0000, 0x0)?; // MM_INDEX
+        self.io.try_write32((mc_addr >> 31) as u32, 0x18)?; // MM_INDEX_HI
+        self.io.try_write32(val, 0x4) // MM_DATA
+    }
+
     // The indirect windows take SMN byte addresses (the C driver passes
     // reg * 4 to both amdgpu_device_indirect_rreg and the PCIE_PORT helpers).
     fn rreg32_pcie(&self, dword_addr: usize) -> Result<u32> {
