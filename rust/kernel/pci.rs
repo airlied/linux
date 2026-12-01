@@ -643,8 +643,9 @@ pub struct Device<Ctx: device::DeviceContext = device::Normal>(
 );
 
 impl<Ctx: device::DeviceContext> Device<Ctx> {
+    /// Returns the raw `struct pci_dev` pointer for the device.
     #[inline]
-    fn as_raw(&self) -> *mut bindings::pci_dev {
+    pub fn as_raw(&self) -> *mut bindings::pci_dev {
         self.0.get()
     }
 }
@@ -809,6 +810,35 @@ impl<'a> Device<device::Core<'a>> {
     pub fn set_master(&self) {
         // SAFETY: `self.as_raw` is guaranteed to be a pointer to a valid `struct pci_dev`.
         unsafe { bindings::pci_set_master(self.as_raw()) };
+    }
+}
+
+impl Device<device::Bound> {
+    /// Allocates a single MSI vector for the device and returns an
+    /// [`crate::irq::IrqRequest`] for it.
+    ///
+    /// Drivers register their handler with the returned request; the device
+    /// only generates interrupts once its own interrupt-output enable is
+    /// set (so a handler registered through this function will not fire
+    /// until the driver explicitly enables the source).
+    ///
+    /// The allocated vectors are not device-managed and would need
+    /// `pci_free_irq_vectors` on teardown; this is intended for
+    /// bring-up-style drivers without a remove path.
+    pub fn msi_irq(&self) -> Result<crate::irq::IrqRequest<'_>> {
+        // SAFETY: `self.as_raw` is guaranteed to be a pointer to a valid
+        // `struct pci_dev`.
+        let n = unsafe {
+            bindings::pci_alloc_irq_vectors(self.as_raw(), 1, 1, bindings::PCI_IRQ_MSI)
+        };
+        if n < 1 {
+            return Err(ENODEV);
+        }
+        // SAFETY: after a successful `pci_alloc_irq_vectors` call,
+        // `pdev->irq` is the allocated interrupt line for this device.
+        let irq = unsafe { (*self.as_raw()).irq } as u32;
+        // SAFETY: `irq` is a valid IRQ number for `self`.
+        Ok(unsafe { crate::irq::IrqRequest::new(self.as_ref(), irq) })
     }
 }
 
