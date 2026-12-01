@@ -14,7 +14,7 @@ use kernel::{
 };
 use core::pin::Pin;
 
-use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gpu::GpuInfo, psp, soc15, ttm};
+use crate::{discovery, discovery::HwIp, file::RoxFile, gem::RoxObject, gmc, gpu::GpuInfo, psp, sdma, soc15, ttm};
 
 pub(crate) type RoxDevice<Ctx = drm::Normal> = drm::Device<RoxDrmDriver, Ctx>;
 
@@ -37,6 +37,8 @@ pub(crate) struct RoxPciData<'bound> {
     discovery: KBox<discovery::DiscoveryInfo>,
     #[expect(unused)]
     psp_ring: psp::PspRing<'bound>,
+    #[expect(unused)]
+    sdma_ring: sdma::SdmaRing<'bound>,
 }
 
 /// DRM registration data (what the ioctls get alongside the device).
@@ -134,6 +136,16 @@ impl pci::Driver for RoxDriver {
         let mut psp_ring = psp::ring_create(&soc, pdev.as_ref())?;
         dev_info!(pdev, "PSP ring buffer ready.\n");
 
+        // GMC must be initialized before PSP firmware loading.
+        // The RLC autoload accesses firmware in TMR through MMHUB.
+        let gmc_info = gmc::gmc_init(&soc, gpu_info.vram_size_mb)?;
+        dev_info!(
+            pdev,
+            "GMC initialized: VRAM MC {:#x}-{:#x}\n",
+            gmc_info.vram_start,
+            gmc_info.vram_end
+        );
+
         let vram_size = (gpu_info.vram_size_mb as u64) * 1024 * 1024;
         psp::psp_load_toc(&soc, &mut psp_ring, pdev.as_ref(), &psp_fw, &discovery)?;
 
@@ -144,6 +156,13 @@ impl pci::Driver for RoxDriver {
         dev_info!(pdev, "IP firmware loaded.\n");
 
         psp::smu_disable_gfxoff(&soc)?;
+
+        gmc::wait_for_rlc_autoload(&soc)?;
+
+        let mut sdma_ring = sdma::sdma_init(&soc, pdev.as_ref())?;
+        dev_info!(pdev, "SDMA ring initialized.\n");
+
+        sdma::sdma_ring_test(&soc, &mut sdma_ring)?;
 
         let bar_devres = bar.into_devres()?;
 
@@ -175,6 +194,7 @@ impl pci::Driver for RoxDriver {
             gpu_info,
             discovery,
             psp_ring,
+            sdma_ring,
         })
     }
 }

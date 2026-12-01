@@ -77,7 +77,6 @@ impl<'a> SocAccessor<'a> {
         }
     }
 
-    #[expect(dead_code)]
     pub(crate) fn base_address(&self, hw_ip: HwIp, instance: u8, segment: usize) -> Option<u32> {
         self.discovery.base_address(hw_ip, instance, segment)
     }

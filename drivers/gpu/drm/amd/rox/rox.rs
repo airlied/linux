@@ -6,11 +6,13 @@ mod discovery;
 mod driver;
 mod file;
 mod gem;
+mod gmc;
 mod gpu;
 mod psp;
 mod psp_cmd;
 mod psp_reg;
 mod regs;
+mod sdma;
 mod soc15;
 mod ttm;
 
