@@ -18,6 +18,8 @@ use kernel::device::Device;
 use kernel::device::Bound;
 use kernel::dma::Coherent;
 use kernel::irq::IrqReturn;
+use kernel::bitfield;
+use kernel::num::Bounded;
 use kernel::prelude::*;
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -43,20 +45,50 @@ const IH_STORM_CLIENT_LIST_CNTL: u32 = 0x00aa;
 const IH_INT_FLOOD_CNTL: u32 = 0x00d5;
 const IH_MSI_STORM_CTRL: u32 = 0x00f1;
 
-// IH_RB_CNTL fields (osssys_7_0_0_sh_mask.h).
-const RB_CNTL_RB_ENABLE: u32 = 1 << 0;
-const RB_CNTL_WPTR_WRITEBACK_ENABLE: u32 = 1 << 8;
-const RB_CNTL_WPTR_OVERFLOW_ENABLE: u32 = 1 << 16;
-const RB_CNTL_ENABLE_INTR: u32 = 1 << 17;
-const RB_CNTL_MC_SNOOP: u32 = 1 << 20;
-// RPTR_REARM [21] — set only once the MSI output (ENABLE_INTR) is live.
-const RB_CNTL_MC_VMID_MASK: u32 = 0x0F << 24;
-const RB_CNTL_MC_SPACE_MASK: u32 = 0x7 << 28;
-const RB_CNTL_WPTR_OVERFLOW_CLEAR: u32 = 1 << 31;
+bitfield! {
+    /// IH_RB_CNTL (osssys_7_0_0_sh_mask.h).
+    struct IhRbCntl(u32) {
+        0:0     rb_enable => bool;
+        /// Ring size, in dwords.
+        5:1     rb_size;
+        8:8     wptr_writeback_enable => bool;
+        16:16   wptr_overflow_enable => bool;
+        17:17   enable_intr => bool;
+        20:20   mc_snoop => bool;
+        /// Set only once the MSI output (ENABLE_INTR) is live.
+        21:21   rptr_rearm => bool;
+        22:22   mc_ro => bool;
+        27:24   mc_vmid;
+        30:28   mc_space;
+        31:31   wptr_overflow_clear => bool;
+    }
+}
 
-// IH_DOORBELL_RPTR fields: OFFSET [27:0] (raw doorbell index units),
-// ENABLE [28].
-const IH_DOORBELL_RPTR_ENABLE: u32 = 1 << 28;
+bitfield! {
+    /// IH_DOORBELL_RPTR: OFFSET [27:0] (raw doorbell index units),
+    /// ENABLE [28].
+    struct IhDoorbellRptr(u32) {
+        27:0    offset;
+        28:28   enable => bool;
+    }
+}
+
+bitfield! {
+    /// IH_MSI_STORM_CTRL: DELAY [11:0].
+    struct MsiStormCtrl(u32) {
+        11:0    delay;
+    }
+}
+
+bitfield! {
+    /// IH ring vector header, dword 0.
+    pub(crate) struct IvHeader(u32) {
+        7:0     client_id;
+        15:8    source_id;
+        23:16   ring_id;
+        27:24   vmid;
+    }
+}
 
 // The IH doorbell: adev->doorbell_index.ih = AMDGPU_NAVI10_DOORBELL_IH
 // (0x178), << 1 for the ring → 0x2F0 in doorbell dword units. The CPU
@@ -123,12 +155,10 @@ pub(crate) fn ih_init<'a>(
 
     // 1. Disable the ring (ih_v7_0_toggle_ring_interrupts(enable=false))
     //    and zero the pointers.
-    let rb = ih_read32(soc, IH_RB_CNTL)?;
-    ih_write32(
-        soc,
-        IH_RB_CNTL,
-        rb & !RB_CNTL_RB_ENABLE & !RB_CNTL_ENABLE_INTR,
-    )?;
+    let rb = IhRbCntl::from(ih_read32(soc, IH_RB_CNTL)?)
+        .with_rb_enable(false)
+        .with_enable_intr(false);
+    ih_write32(soc, IH_RB_CNTL, rb.into())?;
     ih_write32(soc, IH_RB_RPTR, 0)?;
     ih_write32(soc, IH_RB_WPTR, 0)?;
 
@@ -155,17 +185,18 @@ pub(crate) fn ih_init<'a>(
     ih_write32(soc, IH_RB_BASE, (ring_gpu >> 8) as u32)?;
     ih_write32(soc, IH_RB_BASE_HI, ((ring_gpu >> 40) & 0xff) as u32)?;
 
-    let rb = ih_read32(soc, IH_RB_CNTL)?;
     let rb_bufsz = (IH_RING_SIZE / 4).trailing_zeros();
-    let mut rb = rb;
-    rb = (rb & !RB_CNTL_MC_SPACE_MASK) | (4 << 28); // MC_SPACE = 4 (GPU VA)
-    rb |= RB_CNTL_WPTR_OVERFLOW_CLEAR | RB_CNTL_WPTR_OVERFLOW_ENABLE;
-    rb = (rb & !0x3E) | (rb_bufsz << 1); // RB_SIZE (in dwords)
-    rb |= RB_CNTL_WPTR_WRITEBACK_ENABLE | RB_CNTL_MC_SNOOP;
-    rb &= !(1 << 22); // MC_RO = 0
-    rb &= !RB_CNTL_MC_VMID_MASK; // MC_VMID = 0
     // RPTR_REARM stays off (MSI not wired up yet).
-    ih_write32(soc, IH_RB_CNTL, rb)?;
+    let rb = IhRbCntl::from(ih_read32(soc, IH_RB_CNTL)?)
+        .with_const_mc_space::<4>() // MC_SPACE = 4 (GPU VA)
+        .with_wptr_overflow_clear(true)
+        .with_wptr_overflow_enable(true)
+        .with_rb_size(Bounded::<u32, 5>::try_new(rb_bufsz).ok_or(EINVAL)?) // in dwords
+        .with_wptr_writeback_enable(true)
+        .with_mc_snoop(true)
+        .with_mc_ro(false)
+        .with_const_mc_vmid::<0>();
+    ih_write32(soc, IH_RB_CNTL, rb.into())?;
 
     // Wptr writeback address (ring 0) — where the IH publishes its wptr.
     ih_write32(soc, IH_RB_WPTR_ADDR_LO, wptr_wb_gpu as u32)?;
@@ -178,26 +209,37 @@ pub(crate) fn ih_init<'a>(
     ih_write32(
         soc,
         IH_DOORBELL_RPTR,
-        IH_DOORBELL_INDEX | IH_DOORBELL_RPTR_ENABLE,
+        IhDoorbellRptr::zeroed()
+            .with_const_offset::<IH_DOORBELL_INDEX>()
+            .with_enable(true)
+            .into(),
     )?;
 
     // 4. NBIO ih_doorbell_range: route the IH doorbell through GDC S2A
     //    entry 1 (nbif_v6_3_1_ih_doorbell_range: AWID=0, RANGE_SIZE=2).
-    let mut val = soc.rreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_1_CTRL, 2)?;
-    val |= 1; // S2A_DOORBELL_PORT1_ENABLE
-    val &= !0x3E; // S2A_DOORBELL_PORT1_AWID = 0
-    val = (val & !0x0001_FF80) | (IH_DOORBELL_INDEX << 7); // RANGE_OFFSET
-    val = (val & !0x01FE_0000) | (2 << 17); // RANGE_SIZE = 2
-    val &= !0xF000_0000; // AWADDR_31_28_VALUE = 0
-    soc.wreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_1_CTRL, 2, val)?;
+    let entry = crate::soc15::S2aDoorbellEntry::from(
+        soc.rreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_1_CTRL, 2)?,
+    )
+    .with_enable(true)
+    .with_const_awid::<0>()
+    .with_const_range_offset::<IH_DOORBELL_INDEX>()
+    .with_const_range_size::<2>()
+    .with_const_awaddr_31_28::<0>();
+    soc.wreg32(
+        HwIp::Nbio,
+        0,
+        GDC_S2A0_S2A_DOORBELL_ENTRY_1_CTRL,
+        2,
+        entry.into(),
+    )?;
 
     // 5. Storm/flood control (ih_v7_0_irq_init tail).
     let sc = ih_read32(soc, IH_STORM_CLIENT_LIST_CNTL)?;
     ih_write32(soc, IH_STORM_CLIENT_LIST_CNTL, sc | (1 << 18))?; // CLIENT18_IS_STORM_CLIENT
     let fc = ih_read32(soc, IH_INT_FLOOD_CNTL)?;
     ih_write32(soc, IH_INT_FLOOD_CNTL, fc | (1 << 3))?; // FLOOD_CNTL_ENABLE
-    let ms = ih_read32(soc, IH_MSI_STORM_CTRL)?;
-    ih_write32(soc, IH_MSI_STORM_CTRL, (ms & !0xFFF) | 3)?; // DELAY = 3
+    let ms = MsiStormCtrl::from(ih_read32(soc, IH_MSI_STORM_CTRL)?).with_const_delay::<3>();
+    ih_write32(soc, IH_MSI_STORM_CTRL, ms.into())?;
 
     // Flush both hubs' TLBs so the freshly-written ring/wptr PTEs are
     // visible to the walks (see the stale-L2-table-line note in
@@ -207,8 +249,8 @@ pub(crate) fn ih_init<'a>(
 
     // 6. Enable the ring in poll mode: RB_ENABLE only. ENABLE_INTR (the
     //    MSI output) stays off until an IRQ handler exists.
-    let rb = ih_read32(soc, IH_RB_CNTL)?;
-    ih_write32(soc, IH_RB_CNTL, rb | RB_CNTL_RB_ENABLE)?;
+    let rb = IhRbCntl::from(ih_read32(soc, IH_RB_CNTL)?).with_rb_enable(true);
+    ih_write32(soc, IH_RB_CNTL, rb.into())?;
 
     pr_info!(
         "rox: IH ring initialized: VA {:#x}, wptr wb {:#x}, doorbell {:#x}, RB_CNTL={:#x}\n",
@@ -234,13 +276,10 @@ pub(crate) fn ih_init<'a>(
 pub(crate) fn ih_enable_intr(
     soc: &SocAccessor<'_>,
 ) -> Result {
-    const RB_CNTL_RPTR_REARM: u32 = 1 << 21;
-    let rb = ih_read32(soc, IH_RB_CNTL)?;
-    ih_write32(
-        soc,
-        IH_RB_CNTL,
-        rb | RB_CNTL_ENABLE_INTR | RB_CNTL_RPTR_REARM,
-    )?;
+    let rb = IhRbCntl::from(ih_read32(soc, IH_RB_CNTL)?)
+        .with_enable_intr(true)
+        .with_rptr_rearm(true);
+    ih_write32(soc, IH_RB_CNTL, rb.into())?;
     pr_info!(
         "rox: IH interrupt mode enabled (RB_CNTL={:#x})\n",
         ih_read32(soc, IH_RB_CNTL)?
@@ -336,16 +375,15 @@ impl kernel::irq::Handler for IhIrq {
 
         while rptr != wptr && processed < 32 {
             let dw = self.read_entry(rptr);
-            let client_id = dw[0] & 0xff;
-            let src_id = (dw[0] >> 8) & 0xff;
-            let ring_id = (dw[0] >> 16) & 0xff;
-            let vmid = (dw[0] >> 24) & 0xf;
+            let iv = IvHeader::from(dw[0]);
+            let client_id = iv.client_id().get();
+            let src_id = iv.source_id().get();
             pr_info!(
                 "rox: IH entry (irq): client={:#x} src={:#x} ring={:#x} vmid={:#x} ctx={:#x} ts={:#x}:{:#x}\n",
                 client_id,
                 src_id,
-                ring_id,
-                vmid,
+                iv.ring_id().get(),
+                iv.vmid().get(),
                 dw[3],
                 dw[2] & 0xffff,
                 dw[1]

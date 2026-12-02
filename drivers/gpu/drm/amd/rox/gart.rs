@@ -9,23 +9,54 @@
 //! GPU VA 0 like the C driver's BEST_FIT placement, and buffers are mapped
 //! at bump-allocated VAs pointing at their DMA addresses.
 
+use kernel::bitfield;
 use kernel::io::Io as _;
+use kernel::num::Bounded;
 use kernel::prelude::*;
 
 const PAGE_SIZE: u64 = 4096;
 
-// gfx12 GART PTE encoding. The base flags match `gmc_v12_0.c`
-// `gart_pte_flags` (IS_PTE | MTYPE_UC | EXECUTABLE), the per-page flags match
-// `amdgpu_ttm_tt_pte_flags` for cached sysmem pages (VALID | SYSTEM | SNOOPED
-// | READABLE | WRITEABLE).
-const PTE_FLAGS: u64 = (1 << 63) // IS_PTE
-    | (3u64 << 54) // MTYPE_UC
-    | (1 << 6) // WRITEABLE
-    | (1 << 5) // READABLE
-    | (1 << 4) // EXECUTABLE
-    | (1 << 2) // SNOOPED (coherent/cached pages)
-    | (1 << 1) // SYSTEM
-    | (1 << 0); // VALID
+bitfield! {
+    /// gfx12 GART PTE encoding. The base flags match `gmc_v12_0.c`
+    /// `gart_pte_flags` (IS_PTE | MTYPE_UC | EXECUTABLE), the per-page
+    /// flags match `amdgpu_ttm_tt_pte_flags` for cached sysmem pages
+    /// (VALID | SYSTEM | SNOOPED | READABLE | WRITEABLE). The page
+    /// address is always 4K-aligned, so its low offset bits double as
+    /// the flag field.
+    pub(crate) struct Pte(u64) {
+        0:0     valid => bool;
+        1:1     system => bool;
+        2:2     snooped => bool;
+        4:4     executable => bool;
+        5:5     readable => bool;
+        6:6     writeable => bool;
+        /// Page-aligned physical address, in page units.
+        51:12   page;
+        /// Memory type (3 = UC).
+        55:54   mtype;
+        63:63   is_pte => bool;
+    }
+}
+
+impl Pte {
+    /// A VRAM PTE: IS_PTE | MTYPE_UC | RW | EXEC | VALID (no
+    /// SYSTEM/SNOOPED). `phys` is in the VM walker's physical space.
+    fn vram(phys: u64) -> Result<Self> {
+        Ok(Self::zeroed()
+            .with_is_pte(true)
+            .with_const_mtype::<3>()
+            .with_writeable(true)
+            .with_readable(true)
+            .with_executable(true)
+            .with_valid(true)
+            .with_page(Bounded::<u64, 40>::try_new(phys >> 12).ok_or(EINVAL)?))
+    }
+
+    /// A cached-system-memory PTE: the VRAM flags plus SYSTEM | SNOOPED.
+    fn sysmem(phys: u64) -> Result<Self> {
+        Ok(Self::vram(phys)?.with_system(true).with_snooped(true))
+    }
+}
 
 pub(crate) struct Gart {
     /// MC address of the page table in VRAM (for reference/diagnostics).
@@ -131,10 +162,8 @@ impl Gart {
         let gpu_addr = self.base() + self.next;
         let first = (self.next / PAGE_SIZE) as usize;
 
-        // VRAM PTE: IS_PTE | MTYPE_UC | RW | EXEC | VALID (no SYSTEM/SNOOPED).
         // The address field is in the walker's space, not raw MC.
-        let pte: u64 = (1 << 63) | (3u64 << 54) | (1 << 6) | (1 << 5) | (1 << 4) | (1 << 0)
-            | (self.vram_to_pt_phys(mc_addr) & !0xFFFu64);
+        let pte: u64 = Pte::vram(self.vram_to_pt_phys(mc_addr))?.into();
         self.write_pte(vram_io, first, pte)?;
 
         self.next = end;
@@ -169,7 +198,7 @@ impl Gart {
             let mut remaining = run_len as u64;
             let mut addr = dma;
             while remaining > 0 {
-                let pte = PTE_FLAGS | (addr & !(PAGE_SIZE - 1));
+                let pte: u64 = Pte::sysmem(addr)?.into();
                 self.write_pte(vram_io, index, pte)?;
                 index += 1;
                 addr += PAGE_SIZE;
@@ -192,13 +221,7 @@ impl Gart {
     ) -> Result {
         let index = (gpu_addr / PAGE_SIZE) as usize;
         // Same encoding as map_vram_page.
-        let pte: u64 = (1 << 63)
-            | (3u64 << 54)
-            | (1 << 6)
-            | (1 << 5)
-            | (1 << 4)
-            | (1 << 0)
-            | (self.vram_to_pt_phys(mc_addr) & !0xFFFu64);
+        let pte: u64 = Pte::vram(self.vram_to_pt_phys(mc_addr))?.into();
         self.write_pte(vram_io, index, pte)
     }
 
@@ -259,7 +282,7 @@ impl Gart {
         let pages = (len / PAGE_SIZE) as usize;
 
         for i in 0..pages {
-            let pte = PTE_FLAGS | (dma_addr + (i as u64) * PAGE_SIZE);
+            let pte: u64 = Pte::sysmem(dma_addr + (i as u64) * PAGE_SIZE)?.into();
             self.write_pte(vram_io, first + i, pte)?;
         }
 

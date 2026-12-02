@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use kernel::bitfield;
 use kernel::io::{Io, IoBackend, Mmio, MmioBackend, MmioRaw, Region};
+use kernel::num::Bounded;
 use kernel::prelude::*;
 
 use crate::discovery::{DiscoveryInfo, HwIp};
@@ -236,6 +238,26 @@ pub(crate) fn soc_common_init(soc: &SocAccessor<'_>) -> Result {
     Ok(())
 }
 
+bitfield! {
+    /// GDC S2A doorbell routing entry (nbif_v6_3_1). Entry 1 routes the IH
+    /// doorbell, entry 2 the SDMA doorbells; the field layout is shared.
+    pub(crate) struct S2aDoorbellEntry(u32) {
+        /// S2A_DOORBELL_PORTx_ENABLE.
+        0:0     enable => bool;
+        /// S2A_DOORBELL_PORTx_AWID.
+        5:1     awid;
+        /// RANGE_OFFSET, in doorbell dwords.
+        16:7    range_offset;
+        /// RANGE_SIZE, in doorbell dwords.
+        24:17   range_size;
+        /// AWADDR_31_28_VALUE.
+        31:28   awaddr_31_28;
+    }
+}
+
+/// Route the GC (CP/MEC) doorbells through the GDC S2A entries
+/// (mirrors nbif_v6_3_1_gc_doorbell_init — the C driver calls this from
+/// gfx_v12_0_hw_init whenever the nbio implements it, which NBIF 6.3.1 does).
 /// Route the GC (CP/MEC) doorbells through the GDC S2A entries
 /// (mirrors nbif_v6_3_1_gc_doorbell_init — the C driver calls this from
 /// gfx_v12_0_hw_init whenever the nbio implements it, which NBIF 6.3.1 does).
@@ -266,17 +288,26 @@ pub(crate) fn sdma_doorbell_range(
     doorbell_index: u32,
     doorbell_size: u32,
 ) -> Result {
-    let mut val = soc.rreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL, 2)?;
+    let mut entry = S2aDoorbellEntry::from(
+        soc.rreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL, 2)?,
+    );
 
     if use_doorbell {
-        val |= 1; // S2A_DOORBELL_PORT2_ENABLE
-        val = (val & !0x3E) | (0xe << 1); // S2A_DOORBELL_PORT2_AWID = 0xe
-        val = (val & !0x0001_FF80) | (doorbell_index << 7); // RANGE_OFFSET
-        val = (val & !0x01FE_0000) | (doorbell_size << 17); // RANGE_SIZE
-        val = (val & !0xF000_0000) | (0x3 << 28); // AWADDR_31_28_VALUE
+        entry = entry
+            .with_enable(true)
+            .with_const_awid::<0xe>()
+            .with_range_offset(Bounded::<u32, 10>::try_new(doorbell_index).ok_or(EINVAL)?)
+            .with_range_size(Bounded::<u32, 8>::try_new(doorbell_size).ok_or(EINVAL)?)
+            .with_const_awaddr_31_28::<0x3>();
     } else {
-        val &= !0x01FE_0000; // RANGE_SIZE = 0
+        entry = entry.with_range_size(Bounded::<u32, 8>::try_new(0).ok_or(EINVAL)?);
     }
 
-    soc.wreg32(HwIp::Nbio, 0, GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL, 2, val)
+    soc.wreg32(
+        HwIp::Nbio,
+        0,
+        GDC_S2A0_S2A_DOORBELL_ENTRY_2_CTRL,
+        2,
+        entry.into(),
+    )
 }

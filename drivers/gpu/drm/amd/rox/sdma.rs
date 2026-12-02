@@ -4,6 +4,8 @@ use kernel::alloc::flags::GFP_KERNEL;
 use kernel::device::Bound;
 use kernel::dma::Coherent;
 use kernel::io::Io as _;
+use kernel::bitfield;
+use kernel::num::Bounded;
 use kernel::prelude::*;
 use kernel::time::Delta;
 use kernel::time::delay::fsleep;
@@ -49,24 +51,80 @@ const STATUS_UCODE_INIT_DONE: u32 = 1 << 27;
 // base_idx=1 (HYP DEC region)
 const MCU_CNTL: u32 = 0x588e;
 
-// RB_CNTL field masks.
-const RB_CNTL_RB_ENABLE: u32 = 1 << 0;
-const RB_CNTL_RB_SIZE_MASK: u32 = 0x1F << 1;
-const RB_CNTL_MCU_WPTR_POLL_ENABLE: u32 = 1 << 11;
-const RB_CNTL_RPTR_WRITEBACK_ENABLE: u32 = 1 << 12;
-const RB_CNTL_RB_PRIV: u32 = 1 << 23;
-const RB_CNTL_RB_VMID_MASK: u32 = 0x0F << 24;
-// SDMA0_UTCL1_PAGE.ADDR_IS_PA [23]: when set, the engine treats every
-// address (queue fetch, writeback, packet targets) as a raw physical/MC
-// address, silently bypassing UTCL1 translation. Reset default is 0
-// (virtual); firmware-era SDMA use can leave it set.
-const UTCL1_PAGE_ADDR_IS_PA: u32 = 1 << 23;
-// SDMA0_UTCL1_PAGE.REQ_TYPE [4:1], reset default 0.
-const UTCL1_PAGE_REQ_TYPE_MASK: u32 = 0x1E;
+bitfield! {
+    /// SDMA0_QUEUE0_RB_CNTL (sdma_v7_0_sh_mask.h).
+    struct SdmaRbCntl(u32) {
+        0:0     rb_enable => bool;
+        /// Ring size, in dwords.
+        5:1     rb_size;
+        11:11   mcu_wptr_poll_enable => bool;
+        12:12   rptr_writeback_enable => bool;
+        23:23   rb_priv => bool;
+        /// Kernel queues run on VMID 0 (the system domain / GART).
+        27:24   rb_vmid;
+    }
+}
 
-// MCU_CNTL bits.
-const MCU_CNTL_HALT: u32 = 1 << 0;
-const MCU_CNTL_RESET: u32 = 1 << 1;
+bitfield! {
+    /// SDMA0_QUEUE0_WATCHDOG_CNTL: QUEUE_HANG_COUNT [7:0]
+    /// (100ms per unit).
+    struct WatchdogCntl(u32) {
+        7:0     queue_hang_count;
+    }
+}
+
+bitfield! {
+    /// SDMA0_UTCL1_CNTL: RESP_MODE [10:9], REDO_DELAY [4:0].
+    struct Utcl1Cntl(u32) {
+        4:0     redo_delay;
+        10:9    resp_mode;
+    }
+}
+bitfield! {
+    /// SDMA0_UTCL1_PAGE. ADDR_IS_PA [23]: when set, the engine treats
+    /// every address (queue fetch, writeback, packet targets) as a raw
+    /// physical/MC address, silently bypassing UTCL1 translation; reset
+    /// default is 0 (virtual). REQ_TYPE [4:1], reset default 0.
+    struct Utcl1Page(u32) {
+        /// REQ_TYPE.
+        4:1     req_type;
+        /// Read cache policy.
+        13:12   read_policy;
+        /// Write cache policy.
+        15:14   write_policy;
+        /// ADDR_IS_PA.
+        23:23   addr_is_pa => bool;
+    }
+}
+
+bitfield! {
+    /// SDMA0_MCU_CNTL.
+    struct McuCntl(u32) {
+        0:0     halt => bool;
+        1:1     reset => bool;
+    }
+}
+
+bitfield! {
+    /// SDMA0_QUEUE0_DOORBELL: ENABLE [28].
+    struct SdmaDoorbell(u32) {
+        28:28   enable => bool;
+    }
+}
+
+bitfield! {
+    /// SDMA0_QUEUE0_DOORBELL_OFFSET: OFFSET [27:2], in dwords.
+    struct SdmaDoorbellOffset(u32) {
+        27:2    offset;
+    }
+}
+
+bitfield! {
+    /// SDMA0_QUEUE0_IB_CNTL: IB_ENABLE [0].
+    struct IbCntl(u32) {
+        0:0     ib_enable => bool;
+    }
+}
 
 // Doorbell: AMDGPU_NAVI10_DOORBELL_sDMA_ENGINE0 = 0x100; the ring's
 // doorbell_index is (0x100 << 1) in dwords, so the doorbell lands at byte
@@ -138,24 +196,25 @@ pub(crate) fn sdma_init<'a>(
 
     // Ring setup — mirrors sdma_v7_0_gfx_resume_instance (fresh init).
     let rb_bufsz = (SDMA_RING_SIZE / 4).trailing_zeros();
-    let mut rb_cntl = gc_read(soc, RB_CNTL, 0)?;
+    let mut rb = SdmaRbCntl::from(gc_read(soc, RB_CNTL, 0)?);
     // RB_VMID [27:24]: kernel queues must run on VMID 0 (the system
     // domain / GART). A stale non-zero value from firmware state would
     // tag every queue fetch with a context we never programmed — and
     // with the L2 default-page redirect enabled those accesses are
     // silently sent to a (zero) default page instead of faulting.
-    let rb_vmid = (rb_cntl & RB_CNTL_RB_VMID_MASK) >> 24;
+    let rb_vmid = rb.rb_vmid().get();
     if rb_vmid != 0 {
         pr_warn!(
             "rox: SDMA queue0 stale RB_VMID={} (RB_CNTL={:#x}) — clearing to 0\n",
             rb_vmid,
-            rb_cntl
+            u32::from(rb)
         );
     }
-    rb_cntl &= !RB_CNTL_RB_VMID_MASK;
-    rb_cntl = (rb_cntl & !RB_CNTL_RB_SIZE_MASK) | (rb_bufsz << 1);
-    rb_cntl |= RB_CNTL_RB_PRIV;
-    gc_write(soc, RB_CNTL, 0, rb_cntl)?;
+    rb = rb
+        .with_const_rb_vmid::<0>()
+        .with_rb_size(Bounded::<u32, 5>::try_new(rb_bufsz).ok_or(EINVAL)?)
+        .with_rb_priv(true);
+    gc_write(soc, RB_CNTL, 0, rb.into())?;
 
     // Initialize read/write pointers.
     gc_write(soc, RB_RPTR, 0, 0)?;
@@ -172,7 +231,7 @@ pub(crate) fn sdma_init<'a>(
 
     // Bare metal: RPTR_WRITEBACK_ENABLE | MCU_WPTR_POLL_ENABLE, but NOT
     // WPTR_POLL_ENABLE (that is SR-IOV only).
-    rb_cntl |= RB_CNTL_RPTR_WRITEBACK_ENABLE | RB_CNTL_MCU_WPTR_POLL_ENABLE;
+    rb = rb.with_rptr_writeback_enable(true).with_mcu_wptr_poll_enable(true);
 
     // Ring base (hardware expects addr >> 8).
     gc_write(soc, RB_BASE, 0, (ring_gpu_addr >> 8) as u32)?;
@@ -185,12 +244,11 @@ pub(crate) fn sdma_init<'a>(
 
     // Enable the queue doorbell and program its offset
     // (SDMA0_QUEUE0_DOORBELL_OFFSET.OFFSET is in dwords).
-    let mut doorbell = gc_read(soc, DOORBELL, 0)?;
-    doorbell |= 1 << 28; // ENABLE
-    gc_write(soc, DOORBELL, 0, doorbell)?;
-    let mut doorbell_offset = gc_read(soc, DOORBELL_OFFSET, 0)?;
-    doorbell_offset = (doorbell_offset & !0x0FFF_FFFC) | (SDMA_DOORBELL_INDEX << 2);
-    gc_write(soc, DOORBELL_OFFSET, 0, doorbell_offset)?;
+    let doorbell = SdmaDoorbell::from(gc_read(soc, DOORBELL, 0)?).with_enable(true);
+    gc_write(soc, DOORBELL, 0, doorbell.into())?;
+    let doorbell_offset = SdmaDoorbellOffset::from(gc_read(soc, DOORBELL_OFFSET, 0)?)
+        .with_const_offset::<SDMA_DOORBELL_INDEX>();
+    gc_write(soc, DOORBELL_OFFSET, 0, doorbell_offset.into())?;
 
     // Route the SDMA doorbells through the NBIO GDC S2A entry 2
     // (nbif_v6_3_1_sdma_doorbell_range: AWID 0xe, range = doorbell_index ..
@@ -201,15 +259,15 @@ pub(crate) fn sdma_init<'a>(
 
     // Watchdog: QUEUE_HANG_COUNT (100ms per unit); C uses
     // max(usec_timeout / 100000, 1) == 1 for the default timeout.
-    let mut watchdog = gc_read(soc, WATCHDOG_CNTL, 0)?;
-    watchdog = (watchdog & !0xFF) | 1;
-    gc_write(soc, WATCHDOG_CNTL, 0, watchdog)?;
+    let watchdog = WatchdogCntl::from(gc_read(soc, WATCHDOG_CNTL, 0)?)
+        .with_const_queue_hang_count::<1>();
+    gc_write(soc, WATCHDOG_CNTL, 0, watchdog.into())?;
 
     // UTCL1: RESP_MODE = 3 (non-copy addresses), REDO_DELAY = 9.
-    let mut utcl1 = gc_read(soc, UTCL1_CNTL, 0)?;
-    utcl1 = (utcl1 & !0x600) | (3 << 9); // RESP_MODE [10:9]
-    utcl1 = (utcl1 & !0x1F) | 9; // REDO_DELAY [4:0]
-    gc_write(soc, UTCL1_CNTL, 0, utcl1)?;
+    let utcl1 = Utcl1Cntl::from(gc_read(soc, UTCL1_CNTL, 0)?)
+        .with_const_resp_mode::<3>()
+        .with_const_redo_delay::<9>();
+    gc_write(soc, UTCL1_CNTL, 0, utcl1.into())?;
 
     // UTCL1_PAGE: clear ADDR_IS_PA (physical addressing — firmware-era
     // SDMA use can leave this set, making the engine fetch/write raw MC
@@ -217,35 +275,37 @@ pub(crate) fn sdma_init<'a>(
     // 0/virtual), restore REQ_TYPE to the reset default, and set the
     // default cache policies (read NOA = 2, write BYPASS = 3).
     let page_pre = gc_read(soc, UTCL1_PAGE, 0)?;
-    if page_pre & UTCL1_PAGE_ADDR_IS_PA != 0 || page_pre & UTCL1_PAGE_REQ_TYPE_MASK != 0 {
+    let pre = Utcl1Page::from(page_pre);
+    if pre.addr_is_pa() || pre.req_type().get() != 0 {
         pr_warn!(
             "rox: SDMA UTCL1_PAGE in physical/legacy mode ({:#x}) — forcing virtual\n",
             page_pre
         );
     }
-    let mut page = page_pre;
-    page &= !(UTCL1_PAGE_ADDR_IS_PA | UTCL1_PAGE_REQ_TYPE_MASK);
-    page = (page & 0xFF0FFF) | (2 << 12) | (3 << 14);
-    gc_write(soc, UTCL1_PAGE, 0, page)?;
+    let page = pre
+        .with_addr_is_pa(false)
+        .with_const_req_type::<0>()
+        .with_const_read_policy::<2>() // read NOA
+        .with_const_write_policy::<3>(); // write BYPASS
+    gc_write(soc, UTCL1_PAGE, 0, page.into())?;
     pr_info!(
         "rox: SDMA UTCL1_PAGE: {:#x} -> {:#x}\n",
         page_pre,
-        page
+        u32::from(page)
     );
 
     // Unhalt the engine (the PSP path never halts the MCU — matches
     // sdma_v7_0_start which calls sdma_v7_0_enable before gfx_resume).
-    let mcu = gc_read(soc, MCU_CNTL, 1)?;
-    gc_write(soc, MCU_CNTL, 1, mcu & !(MCU_CNTL_HALT | MCU_CNTL_RESET))?;
+    let mcu = McuCntl::from(gc_read(soc, MCU_CNTL, 1)?).with_halt(false).with_reset(false);
+    gc_write(soc, MCU_CNTL, 1, mcu.into())?;
 
     // Enable the ring buffer.
-    rb_cntl |= RB_CNTL_RB_ENABLE;
-    gc_write(soc, RB_CNTL, 0, rb_cntl)?;
+    rb = rb.with_rb_enable(true);
+    gc_write(soc, RB_CNTL, 0, rb.into())?;
 
     // Enable DMA IBs.
-    let mut ib_cntl = gc_read(soc, IB_CNTL, 0)?;
-    ib_cntl |= 1; // IB_ENABLE
-    gc_write(soc, IB_CNTL, 0, ib_cntl)?;
+    let ib_cntl = IbCntl::from(gc_read(soc, IB_CNTL, 0)?).with_ib_enable(true);
+    gc_write(soc, IB_CNTL, 0, ib_cntl.into())?;
 
     // State dump at init end — catches register writes that never land or
     // are clobbered immediately after programming (e.g. by an RLC
@@ -721,14 +781,16 @@ pub(crate) fn sdma_ring_test(
         // doorbell alone carries the wptr.
         let rewind_and_resubmit = || -> Result {
             let rb_cntl = gc_read(soc, RB_CNTL, 0)?;
-            gc_write(soc, RB_CNTL, 0, rb_cntl & !RB_CNTL_RB_ENABLE)?;
+            let rb_disabled = SdmaRbCntl::from(rb_cntl).with_rb_enable(false);
+            gc_write(soc, RB_CNTL, 0, rb_disabled.into())?;
             gc_write(soc, RB_RPTR, 0, 0)?;
             gc_write(soc, RB_RPTR_HI, 0, 0)?;
             gc_write(soc, MINOR_PTR_UPDATE, 0, 1)?;
             gc_write(soc, RB_WPTR, 0, 0)?;
             gc_write(soc, RB_WPTR_HI, 0, 0)?;
             gc_write(soc, MINOR_PTR_UPDATE, 0, 0)?;
-            gc_write(soc, RB_CNTL, 0, rb_cntl | RB_CNTL_RB_ENABLE)?;
+            let rb_enabled = SdmaRbCntl::from(rb_cntl).with_rb_enable(true);
+            gc_write(soc, RB_CNTL, 0, rb_enabled.into())?;
             doorbell.try_write64(0x40, SDMA_DOORBELL_BYTE_OFFSET)
         };
 
@@ -764,15 +826,15 @@ pub(crate) fn sdma_ring_test(
     //                  directly — tests whether the fetch reads the
     //                  RB_BASE value as a raw/aperture address
     let rewind_and_kick = |ring: &mut SdmaRing<'_>| -> Result {
-        let rb_cntl = gc_read(soc, RB_CNTL, 0)?;
-        gc_write(soc, RB_CNTL, 0, rb_cntl & !RB_CNTL_RB_ENABLE)?;
+        let rb_cntl = SdmaRbCntl::from(gc_read(soc, RB_CNTL, 0)?).with_rb_enable(false);
+        gc_write(soc, RB_CNTL, 0, rb_cntl.into())?;
         gc_write(soc, RB_RPTR, 0, 0)?;
         gc_write(soc, RB_RPTR_HI, 0, 0)?;
         gc_write(soc, MINOR_PTR_UPDATE, 0, 1)?;
         gc_write(soc, RB_WPTR, 0, 0)?;
         gc_write(soc, RB_WPTR_HI, 0, 0)?;
         gc_write(soc, MINOR_PTR_UPDATE, 0, 0)?;
-        gc_write(soc, RB_CNTL, 0, rb_cntl | RB_CNTL_RB_ENABLE)?;
+        gc_write(soc, RB_CNTL, 0, rb_cntl.with_rb_enable(true).into())?;
         let wb = 16u64 * 4;
         unsafe {
             core::ptr::write_volatile(
@@ -829,18 +891,18 @@ pub(crate) fn sdma_ring_test(
     // C) RB_BASE = the VRAM MC address of the probe page (bypassing the
     // GART VA entirely — inside the system aperture either way).
     {
-        let rb_cntl = gc_read(soc, RB_CNTL, 0)?;
-        gc_write(soc, RB_CNTL, 0, rb_cntl & !RB_CNTL_RB_ENABLE)?;
+        let rb_cntl = SdmaRbCntl::from(gc_read(soc, RB_CNTL, 0)?).with_rb_enable(false);
+        gc_write(soc, RB_CNTL, 0, rb_cntl.into())?;
         gc_write(soc, RB_BASE, 0, (vram_probe_mc >> 8) as u32)?;
         gc_write(soc, RB_BASE_HI, 0, (vram_probe_mc >> 40) as u32)?;
         rewind_and_kick(ring)?;
         read_state("RB_BASE=VRAM MC")?;
         // Restore RB_BASE to the ring's GART VA.
-        let rb_cntl = gc_read(soc, RB_CNTL, 0)?;
-        gc_write(soc, RB_CNTL, 0, rb_cntl & !RB_CNTL_RB_ENABLE)?;
+        let rb_cntl = SdmaRbCntl::from(gc_read(soc, RB_CNTL, 0)?).with_rb_enable(false);
+        gc_write(soc, RB_CNTL, 0, rb_cntl.into())?;
         gc_write(soc, RB_BASE, 0, (ring.gpu_addr >> 8) as u32)?;
         gc_write(soc, RB_BASE_HI, 0, (ring.gpu_addr >> 40) as u32)?;
-        gc_write(soc, RB_CNTL, 0, rb_cntl | RB_CNTL_RB_ENABLE)?;
+        gc_write(soc, RB_CNTL, 0, rb_cntl.with_rb_enable(true).into())?;
     }
 
     // Non-fatal during bring-up: the diagnostics above tell the story, and

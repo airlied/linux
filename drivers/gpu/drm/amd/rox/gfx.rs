@@ -5,6 +5,8 @@ use kernel::device::Bound;
 use kernel::dma::Coherent;
 use kernel::firmware::Firmware;
 use kernel::io::Io as _;
+use kernel::bitfield;
+use kernel::num::Bounded;
 use kernel::prelude::*;
 use kernel::str::CString;
 use kernel::time::Delta;
@@ -259,11 +261,72 @@ const RM_INT_SEL_AFTER_WRITE: u32 = 2 << 24;
 // ME1 pipe 0) EOP interrupt enable, per gfx_v12_0_set_compute_eop_
 // interrupt_state.
 const CP_ME1_PIPE0_INT_CNTL: u32 = 0x1e25;
-const ME1_PIPE_INT_TIME_STAMP_INT_ENABLE: u32 = 1 << 26;
-const ME1_PIPE_INT_GENERIC0_INT_ENABLE: u32 = 1 << 31;
 
 fn packet3(op: u32, n: u32) -> u32 {
     (PACKET_TYPE3 << 30) | ((op & 0xFF) << 8) | ((n & 0x3FFF) << 16)
+}
+
+bitfield! {
+    /// GRBM_GFX_CNTL: QUEUEID [10:8], VMID [7:4], MEID [3:2], PIPEID [1:0].
+    struct GrbmGfxCntl(u32) {
+        1:0     pipe_id;
+        3:2     me_id;
+        7:4     vmid;
+        10:8    queue_id;
+    }
+}
+
+bitfield! {
+    /// CP_HQD_QUANTUM: QUANTUM_EN [0], QUANTUM_SCALE [5:4],
+    /// QUANTUM_DURATION [11:8].
+    struct HqdQuantum(u32) {
+        0:0     quantum_en => bool;
+        5:4     quantum_scale;
+        11:8    quantum_duration;
+    }
+}
+
+bitfield! {
+    /// CP_HQD_PQ_CONTROL — the fields rox programs. MIN_AVAIL_SIZE
+    /// [21:20] is preserved from the hardware default.
+    struct HqdPqControl(u32) {
+        /// QUEUE_SIZE (log2(dwords) - 1).
+        5:0     queue_size;
+        13:8    rptr_block_size;
+        28:28   unord_dispatch => bool;
+        30:30   priv_state => bool;
+        31:31   kmd_queue => bool;
+    }
+}
+
+bitfield! {
+    /// CP_HQD_EOP_CONTROL: EOP_SIZE [5:0].
+    struct HqdEopControl(u32) {
+        5:0     eop_size;
+    }
+}
+
+bitfield! {
+    /// CP_PQ_WPTR_POLL_CNTL: WPTR_POLL_EN [31].
+    struct PqWptrPollCntl(u32) {
+        31:31   wptr_poll_en => bool;
+    }
+}
+
+bitfield! {
+    /// CP_PQ_STATUS: DOORBELL_ENABLE [1].
+    struct PqStatus(u32) {
+        1:1     doorbell_enable => bool;
+    }
+}
+
+bitfield! {
+    /// CP_ME1_PIPE0_INT_CNTL — the interrupt enables rox sets
+    /// (gfx_v12_0_set_compute_eop_interrupt_state).
+    struct Me1PipeIntCntl(u32) {
+        26:26   time_stamp_int_enable => bool;
+        31:31   generic0_int_enable => bool;
+    }
 }
 
 fn gc_read(
@@ -412,8 +475,11 @@ fn grbm_select(
     pipe: u32,
     queue: u32,
 ) -> Result {
-    let val = (pipe & 3) | ((me & 3) << 2) | ((queue & 7) << 8);
-    gc_write(soc, GRBM_GFX_CNTL, 1, val)
+    let val = GrbmGfxCntl::zeroed()
+        .with_pipe_id(Bounded::<u32, 2>::try_new(pipe).ok_or(EINVAL)?)
+        .with_me_id(Bounded::<u32, 2>::try_new(me).ok_or(EINVAL)?)
+        .with_queue_id(Bounded::<u32, 3>::try_new(queue).ok_or(EINVAL)?);
+    gc_write(soc, GRBM_GFX_CNTL, 1, val.into())
 }
 
 fn grbm_select_vmid(
@@ -423,8 +489,12 @@ fn grbm_select_vmid(
     queue: u32,
     vmid: u32,
 ) -> Result {
-    let val = (pipe & 3) | ((me & 3) << 2) | ((vmid & 0xf) << 4) | ((queue & 7) << 8);
-    gc_write(soc, GRBM_GFX_CNTL, 1, val)
+    let val = GrbmGfxCntl::zeroed()
+        .with_pipe_id(Bounded::<u32, 2>::try_new(pipe).ok_or(EINVAL)?)
+        .with_me_id(Bounded::<u32, 2>::try_new(me).ok_or(EINVAL)?)
+        .with_vmid(Bounded::<u32, 4>::try_new(vmid).ok_or(EINVAL)?)
+        .with_queue_id(Bounded::<u32, 3>::try_new(queue).ok_or(EINVAL)?);
+    gc_write(soc, GRBM_GFX_CNTL, 1, val.into())
 }
 
 fn config_gfx_rs64(
@@ -677,7 +747,7 @@ fn compute_mqd_init(
     eop_gpu_addr: u64,
     rptr_gpu_addr: u64,
     wptr_gpu_addr: u64,
-) {
+) -> Result {
     let w = |off, val| mqd_write(mqd_buf, off, val);
 
     w(0, 0xC0310800); // header
@@ -706,7 +776,14 @@ fn compute_mqd_init(
     w(134, 0); // queue priority: normal
 
     // Quantum: QUANTUM_EN=1, QUANTUM_SCALE=1, QUANTUM_DURATION=1.
-    w(135, (1 << 0) | (1 << 4) | (1 << 8));
+    w(
+        135,
+        HqdQuantum::zeroed()
+            .with_quantum_en(true)
+            .with_const_quantum_scale::<1>()
+            .with_const_quantum_duration::<1>()
+            .into(),
+    );
 
     // PQ base address (hardware expects addr >> 8).
     let hqd_addr = ring_gpu_addr >> 8;
@@ -730,14 +807,14 @@ fn compute_mqd_init(
     // PQ control: QUEUE_SIZE + RPTR_BLOCK_SIZE=9 + UNORD_DISPATCH + PRIV_STATE + KMD_QUEUE,
     // starting from the hardware default so MIN_AVAIL_SIZE (bits [21:20]) stays 3
     // (matches gfx_v12_0_compute_mqd_init which RMWs regCP_HQD_PQ_CONTROL_DEFAULT).
-    let queue_size_field = ((ring_size / 4).trailing_zeros() - 1) & 0x3F;
-    let mut pq_control = CP_HQD_PQ_CONTROL_DEFAULT;
-    pq_control = (pq_control & !0x3F) | queue_size_field; // QUEUE_SIZE [5:0]
-    pq_control = (pq_control & !(0x3F << 8)) | (9 << 8); // RPTR_BLOCK_SIZE [13:8]
-    pq_control |= 1 << 28; // UNORD_DISPATCH
-    pq_control |= 1 << 30; // PRIV_STATE
-    pq_control |= 1 << 31; // KMD_QUEUE
-    w(145, pq_control);
+    let queue_size_field = (ring_size / 4).trailing_zeros() - 1;
+    let pq_control = HqdPqControl::from(CP_HQD_PQ_CONTROL_DEFAULT)
+        .with_queue_size(Bounded::<u32, 6>::try_new(queue_size_field).ok_or(EINVAL)?)
+        .with_const_rptr_block_size::<9>()
+        .with_unord_dispatch(true)
+        .with_priv_state(true)
+        .with_kmd_queue(true);
+    w(145, pq_control.into());
 
     // IB control.
     w(149, CP_HQD_IB_CONTROL_DEFAULT);
@@ -751,12 +828,14 @@ fn compute_mqd_init(
     w(166, (eop_addr >> 32) as u32);
 
     // EOP control: EOP_SIZE = log2(2048/4) - 1 = 8.
-    let eop_ctrl = (CP_HQD_EOP_CONTROL_DEFAULT & !0x3F) | 8;
-    w(167, eop_ctrl);
+    let eop_ctrl = HqdEopControl::from(CP_HQD_EOP_CONTROL_DEFAULT).with_const_eop_size::<8>();
+    w(167, eop_ctrl.into());
 
     // Write pointers = 0.
     w(182, 0);
     w(183, 0);
+
+    Ok(())
 }
 
 fn kiq_init_register(
@@ -769,8 +848,9 @@ fn kiq_init_register(
     grbm_select(soc, 1, 0, 0)?;
 
     // Disable wptr polling — KIQ uses doorbells, not memory polling.
-    let poll_cntl = gc_read(soc, CP_PQ_WPTR_POLL_CNTL, 0)?;
-    gc_write(soc, CP_PQ_WPTR_POLL_CNTL, 0, poll_cntl & !(1u32 << 31))?;
+    let poll_cntl = PqWptrPollCntl::from(gc_read(soc, CP_PQ_WPTR_POLL_CNTL, 0)?)
+        .with_wptr_poll_en(false);
+    gc_write(soc, CP_PQ_WPTR_POLL_CNTL, 0, poll_cntl.into())?;
 
     // EOP buffer.
     gc_write(soc, CP_HQD_EOP_BASE_ADDR, 0, r(165))?;
@@ -840,8 +920,8 @@ fn kiq_init_register(
     gc_write(soc, CP_HQD_ACTIVE, 0, r(130))?;
 
     // Enable doorbell-triggered command fetching (CP_PQ_STATUS DOORBELL_ENABLE bit 1).
-    let pq_status = gc_read(soc, CP_PQ_STATUS, 0)?;
-    gc_write(soc, CP_PQ_STATUS, 0, pq_status | (1 << 1))?;
+    let pq_status = PqStatus::from(gc_read(soc, CP_PQ_STATUS, 0)?).with_doorbell_enable(true);
+    gc_write(soc, CP_PQ_STATUS, 0, pq_status.into())?;
 
     // Deselect.
     grbm_select(soc, 0, 0, 0)?;
@@ -938,7 +1018,7 @@ pub(crate) fn gfx_init<'a>(
         eop_gpu_addr,
         wb_gpu_addr,
         wb_gpu_addr + 256,
-    );
+    )?;
 
     kiq_init_register(soc, &mqd_buf)?;
 
@@ -1001,13 +1081,10 @@ pub(crate) fn gfx_ring_test(
 
     // Enable the CP EOP interrupt for this pipe (the KIQ lives on MEC
     // ME1 pipe 0) — gfx_v12_0_set_compute_eop_interrupt_state(ENABLE).
-    let mec_int_cntl = gc_read(soc, CP_ME1_PIPE0_INT_CNTL, 0)?;
-    gc_write(
-        soc,
-        CP_ME1_PIPE0_INT_CNTL,
-        0,
-        mec_int_cntl | ME1_PIPE_INT_TIME_STAMP_INT_ENABLE | ME1_PIPE_INT_GENERIC0_INT_ENABLE,
-    )?;
+    let mec_int_cntl = Me1PipeIntCntl::from(gc_read(soc, CP_ME1_PIPE0_INT_CNTL, 0)?)
+        .with_time_stamp_int_enable(true)
+        .with_generic0_int_enable(true);
+    gc_write(soc, CP_ME1_PIPE0_INT_CNTL, 0, mec_int_cntl.into())?;
 
     let ring_slice = unsafe { ring.ring_buf.as_mut() };
 
