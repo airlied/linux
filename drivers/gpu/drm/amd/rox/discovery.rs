@@ -2,9 +2,11 @@
 
 use kernel::alloc::flags::*;
 use kernel::alloc::{KBox, KVec};
+use kernel::io::Io as _;
+use kernel::num::Bounded;
 use kernel::prelude::*;
 
-use crate::regs;
+use crate::regs::{MM_DATA, MM_INDEX, MM_INDEX_HI};
 
 const BINARY_SIGNATURE: u32 = 0x2821_1407;
 const DISCOVERY_TABLE_SIGNATURE: u32 = 0x5344_5049;
@@ -229,15 +231,16 @@ fn read_vram_indirect(
 
     for i in (0..aligned_len).step_by(4) {
         let addr = offset + i as u64;
-        let lo = (addr as u32) | 0x8000_0000;
         let hi = (addr >> 31) as u32;
 
-        regs::MM_INDEX.write(io, lo)?;
+        io.try_write_reg(MM_INDEX::zeroed()
+            .with_hi_en(true)
+            .with_addr(Bounded::<u32, 31>::try_new((addr & 0x7FFF_FFFF) as u32).ok_or(EINVAL)?))?;
         if hi != last_hi {
-            regs::MM_INDEX_HI.write(io, hi)?;
+            io.try_write_reg(MM_INDEX_HI::zeroed().with_value(hi))?;
             last_hi = hi;
         }
-        let val = regs::MM_DATA.read(io)?;
+        let val = io.try_read(MM_DATA)?.value();
 
         let bytes = val.to_le_bytes();
         let remaining = len.saturating_sub(i);

@@ -1,26 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0
 
-#![allow(dead_code)]
+use kernel::io::{register, Region};
 
-use kernel::io::Io as _;
-use kernel::prelude::*;
+register! {
+    base: Region;
 
-pub(crate) struct Register<const OFFSET: usize>;
-
-impl<const OFFSET: usize> Register<OFFSET> {
-    #[inline]
-    pub(crate) fn read(&self, io: &crate::soc15::MmioRegion<'_>) -> Result<u32> {
-        io.try_read32(OFFSET)
+    /// Address for the MM_DATA VRAM access window. Bit 31 selects 64-bit
+    /// addressing; the address bits above [30:0] go to MM_INDEX_HI (see
+    /// C's amdgpu_device_mm_access).
+    pub(crate) MM_INDEX(u32) @ 0x0 {
+        31:31   hi_en => bool;
+        30:0    addr;
     }
 
-    #[inline]
-    pub(crate) fn write(&self, io: &crate::soc15::MmioRegion<'_>, value: u32) -> Result {
-        io.try_write32(value, OFFSET)
+    /// Data window for MM_INDEX-addressed VRAM dwords.
+    pub(crate) MM_DATA(u32) @ 0x4 {
+        31:0    value => u32;
+    }
+
+    /// Upper address bits for MM_INDEX (bits 63:31 of the VRAM offset).
+    pub(crate) MM_INDEX_HI(u32) @ 0x18 {
+        31:0    value => u32;
+    }
+
+    /// VRAM size in megabytes (amdgpu dword offset 0xDE3).
+    pub(crate) RCC_CONFIG_MEMSIZE(u32) @ 0x378C {
+        31:0    vram_size_mb => u32;
     }
 }
-
-pub(crate) const MM_INDEX: Register<0x0> = Register;
-pub(crate) const MM_INDEX_HI: Register<0x18> = Register;
-pub(crate) const MM_DATA: Register<0x4> = Register;
-
-pub(crate) const RCC_CONFIG_MEMSIZE: Register<0x378C> = Register;

@@ -123,9 +123,8 @@ impl<'a> SocAccessor<'a> {
     /// zero), so it is read-only in practice; use the BAR0 aperture for
     /// writes.
     pub(crate) fn vram_read32(&self, vram_off: u64) -> Result<u32> {
-        self.io.try_write32((vram_off as u32) | 0x8000_0000, 0x0)?; // MM_INDEX
-        self.io.try_write32((vram_off >> 31) as u32, 0x18)?; // MM_INDEX_HI
-        self.io.try_read32(0x4) // MM_DATA
+        self.mm_index_set(vram_off)?;
+        self.io.try_read(crate::regs::MM_DATA).map(|v| v.value())
     }
 
     /// Write a dword to VRAM (MC address) through the MM_INDEX/MM_DATA
@@ -133,9 +132,21 @@ impl<'a> SocAccessor<'a> {
     /// future experimentation.
     #[expect(dead_code)]
     pub(crate) fn vram_write32(&self, mc_addr: u64, val: u32) -> Result {
-        self.io.try_write32((mc_addr as u32) | 0x8000_0000, 0x0)?; // MM_INDEX
-        self.io.try_write32((mc_addr >> 31) as u32, 0x18)?; // MM_INDEX_HI
-        self.io.try_write32(val, 0x4) // MM_DATA
+        self.mm_index_set(mc_addr)?;
+        self.io.try_write_reg(crate::regs::MM_DATA::zeroed().with_value(val))
+    }
+
+    /// Point the MM_INDEX/MM_DATA window at `vram_off` (a 0-based VRAM
+    /// offset) for 64-bit addressing.
+    fn mm_index_set(&self, vram_off: u64) -> Result {
+        self.io.try_write_reg(crate::regs::MM_INDEX::zeroed()
+            .with_hi_en(true)
+            .with_addr(
+                Bounded::<u32, 31>::try_new((vram_off & 0x7FFF_FFFF) as u32).ok_or(EINVAL)?,
+            ))?;
+        self.io.try_write_reg(
+            crate::regs::MM_INDEX_HI::zeroed().with_value((vram_off >> 31) as u32),
+        )
     }
 
     // The indirect windows take SMN byte addresses (the C driver passes
